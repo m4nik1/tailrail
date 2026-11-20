@@ -1,0 +1,49 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: #100f14;
+    color: #ecebf0;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+}
+
+.railway-grid {
+  background-color: #100f14;
+  background-image: radial-gradient(rgba(167, 139, 250, 0.16) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+.railway-card {
+  background: linear-gradient(180deg, #191822 0%, #15141d 100%);
+  border: 1px solid #2a2838;
+  box-shadow: 0 10px 30px -12px rgba(0, 0, 0, 0.75);
+}
+
+.railway-card:hover {
+  border-color: #46425f;
+}
+
+.railway-card-selected {
+  border-color: #8b5cf6 !important;
+  box-shadow: 0 0 0 1px rgba(139, 92, 246, 0.45), 0 14px 36px -12px rgba(139, 92, 246, 0.25);
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #2b2938;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3d3a50;
+}
