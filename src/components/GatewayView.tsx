@@ -1,281 +1,380 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, ExternalLink, FileCode2, Flame, Play, Server, Zap } from 'lucide-react';
+import { Play, RotateCw } from 'lucide-react';
+import { Button } from '@ui-sdk/react/button';
+import {
+  SegmentedControl,
+  SegmentedControlIndicator,
+  SegmentedControlItem,
+} from '@ui-sdk/react/segmented-control';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@ui-sdk/react/select';
 import { api } from '../api';
-import type { GatewayEngine, GeneratedGatewayBundle, Project } from '../../shared/types';
+import type { GatewayEngine, GeneratedGatewayBundle, Project, Service, SystemStatus } from '../../shared/types';
+import {
+  appliedRouteFor,
+  CopyButton,
+  engineName,
+  engineVar,
+  isGatewayRouted,
+  KIND_LABEL,
+  LineBullet,
+  PageHead,
+  ROUTE_STATE_LABEL,
+  routeState,
+  SectionHead,
+  StatusText,
+  type RouteState,
+} from './ui';
 
 interface GatewayViewProps {
   project: Project;
+  services: Service[];
   gatewayBundle: GeneratedGatewayBundle | null;
+  status: SystemStatus | null;
   onSwitchEngine: (engine: GatewayEngine) => Promise<void>;
   onDeployGateway: () => Promise<void>;
   busy: boolean;
 }
 
-export function GatewayView({
-  project,
-  gatewayBundle,
-  onSwitchEngine,
-  onDeployGateway,
-  busy,
-}: GatewayViewProps) {
+const UPSTREAM_FALLBACK: Record<Exclude<RouteState, 'live'>, string> = {
+  reload: 'Set on reload',
+  gateway: 'Set when the gateway starts',
+  service: 'Set when it starts',
+};
+
+function RouteDot({ on, color }: { on: boolean; color: string }) {
+  return (
+    <span
+      aria-hidden="true"
+      className="h-3 w-3 shrink-0 rounded-full"
+      style={{ background: on ? color : 'var(--color-sheet)', boxShadow: `inset 0 0 0 3px ${color}`, opacity: on ? 1 : 0.6 }}
+    />
+  );
+}
+
+const ENGINES: Array<{ key: GatewayEngine; tagline: string; points: React.ReactNode[] }> = [
+  {
+    key: 'nitro',
+    tagline: 'Pick it when agents need to find and trace each other.',
+    points: [
+      <>Adds agent lineage and timing headers to every request</>,
+      <>
+        Publishes a route list at <code>/_tailrail/routes</code>
+      </>,
+    ],
+  },
+  {
+    key: 'nginx',
+    tagline: 'Pick it for long-lived streams and the smallest footprint.',
+    points: [
+      <>Keeps MCP and SSE streams open for up to an hour</>,
+      <>
+        Runs in about 5 MB of memory on <code>nginx:alpine</code>
+      </>,
+    ],
+  },
+];
+
+function shortAddress(url: string, gatewayPort: number): string {
+  const bare = url.replace(/^https?:\/\//, '');
+  const marker = `:${gatewayPort}/`;
+  const at = bare.indexOf(marker);
+  return at >= 0 ? bare.slice(at + marker.length - 1) : bare;
+}
+
+export function GatewayView({ project, services, gatewayBundle, status, onSwitchEngine, onDeployGateway, busy }: GatewayViewProps) {
   const [previewEngine, setPreviewEngine] = useState<GatewayEngine>(project.gatewayEngine);
-  const [previewBundle, setPreviewBundle] = useState<GeneratedGatewayBundle | null>(gatewayBundle);
-  const [selectedFile, setSelectedFile] = useState<string>('');
-  const [copied, setCopied] = useState(false);
+  const [previewCache, setPreviewCache] = useState<Record<string, GeneratedGatewayBundle>>(() =>
+    gatewayBundle ? { [`${gatewayBundle.projectId}:${gatewayBundle.engine}`]: gatewayBundle } : {},
+  );
+  const [previewState, setPreviewState] = useState<'loading' | 'ready' | 'error'>('ready');
+  const [retry, setRetry] = useState(0);
+  const [selectedFile, setSelectedFile] = useState('');
 
   useEffect(() => {
     setPreviewEngine(project.gatewayEngine);
-    setPreviewBundle(gatewayBundle);
-  }, [project.gatewayEngine, gatewayBundle]);
+  }, [project.id, project.gatewayEngine]);
+
+  const cacheKey = `${project.id}:${previewEngine}`;
 
   useEffect(() => {
     let cancelled = false;
+    setPreviewState('loading');
     api
       .previewGateway(project.id, previewEngine)
       .then((bundle) => {
         if (cancelled) return;
-        setPreviewBundle(bundle);
+        setPreviewCache((prev) => ({ ...prev, [`${project.id}:${previewEngine}`]: bundle }));
+        setPreviewState('ready');
         const files = Object.keys(bundle.files);
         setSelectedFile((prev) => (files.includes(prev) ? prev : bundle.entryFile || files[0] || ''));
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setPreviewState('error');
+      });
     return () => {
       cancelled = true;
     };
-  }, [project.id, previewEngine, project.updatedAt]);
+  }, [project.id, previewEngine, project.updatedAt, retry]);
 
-  const fileNames = previewBundle ? Object.keys(previewBundle.files) : [];
-  const activeFileName = fileNames.includes(selectedFile) ? selectedFile : fileNames[0] || '';
-  const activeFileContent = previewBundle && activeFileName ? previewBundle.files[activeFileName] : '';
-
-  const copyFile = () => {
-    navigator.clipboard.writeText(activeFileContent).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
+  const shown = previewCache[cacheKey] ?? null;
+  const fileNames = shown ? Object.keys(shown.files) : [];
+  const activeFileName = fileNames.includes(selectedFile) ? selectedFile : shown?.entryFile || fileNames[0] || '';
+  const live = project.gatewayStatus === 'running';
+  const host = status?.tailscale.online ? status.tailscale.selfTailscaleIp : '127.0.0.1';
+  const routes = services
+    .filter((svc) => isGatewayRouted(svc, project))
+    .map((svc) => {
+      const r = appliedRouteFor(svc, project);
+      const state = routeState(svc, project);
+      const url = r?.publicUrl ?? svc.publicUrl;
+      return {
+        id: svc.id,
+        name: svc.name,
+        kind: svc.kind,
+        upstream: r?.upstream ?? null,
+        address: url.replace(/^https?:\/\//, ''),
+        path: shortAddress(url, project.gatewayPort),
+        href: url,
+        state,
+      };
+    });
+  const liveCount = routes.filter((r) => r.state === 'live').length;
 
   return (
-    <div className="h-full overflow-y-auto p-6">
-      <div className="mx-auto max-w-6xl space-y-6">
-        {/* Header */}
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h1 className="text-xl font-semibold text-white">Gateway Engine: Nitro vs Nginx</h1>
-            <p className="mt-1 text-sm text-zinc-400">
-              Choose how <span className="font-medium text-zinc-200">{project.name}</span> routes tailnet traffic on port{' '}
-              <code className="text-violet-300">:{project.gatewayPort}</code>. Switch anytime via UI or MCP tool{' '}
-              <code className="text-violet-300">switch_gateway_engine</code>.
-            </p>
-          </div>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onDeployGateway}
-            className="inline-flex items-center gap-2 rounded-lg bg-violet-600 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
-          >
-            <Play className="h-3.5 w-3.5" />
-            {busy
-              ? 'Applying...'
-              : project.gatewayStatus === 'running'
-                ? `Reload ${project.gatewayEngine.toUpperCase()} Container`
-                : `Start ${project.gatewayEngine.toUpperCase()} Gateway`}
-          </button>
-        </div>
+    <div className="h-full overflow-y-auto">
+      <div className="mx-auto max-w-[72rem] px-4 pt-8 pb-16 sm:px-8 sm:pt-12">
+        <PageHead
+          title="Gateway"
+          actions={
+            <>
+              <StatusText status={live ? 'running' : 'stopped'} className="mr-2" />
+              <Button data-variant="solid" disabled={busy} onClick={() => void onDeployGateway()}>
+                {live ? <RotateCw aria-hidden="true" /> : <Play aria-hidden="true" />}
+                {busy ? 'Applying' : live ? `Reload ${engineName(project.gatewayEngine)}` : `Start ${engineName(project.gatewayEngine)}`}
+              </Button>
+            </>
+          }
+        >
+          <p>
+            One proxy at <span className="font-mono text-[14px] text-ink">{host}:{project.gatewayPort}</span> sends HTTP
+            traffic to each running service in {project.name}. Databases and services with their own tailnet address skip
+            it.
+          </p>
+        </PageHead>
 
-        {/* Engine Choice Cards */}
-        <div className="grid gap-4 md:grid-cols-2">
-          {/* Nitro Card */}
-          <div
-            onClick={() => setPreviewEngine('nitro')}
-            className={`cursor-pointer rounded-2xl border p-5 transition ${
-              project.gatewayEngine === 'nitro'
-                ? 'border-violet-500 bg-violet-500/10 shadow-[0_0_30px_-12px_rgba(139,92,246,0.45)]'
-                : previewEngine === 'nitro'
-                  ? 'border-violet-500/50 bg-[#171622]'
-                  : 'border-[#2a2838] bg-[#15141e] hover:border-[#3e3b55]'
-            }`}
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-violet-500/40 bg-violet-500/15 text-violet-300">
-                  <Flame className="h-5 w-5" />
-                </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-base font-semibold text-white">Nitro (UnJS)</h2>
-                    {project.gatewayEngine === 'nitro' && (
-                      <span className="rounded-full bg-violet-600 px-2 py-0.5 text-[10px] font-semibold uppercase text-white">
-                        Active
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-xs text-zinc-400">Programmable TypeScript Gateway &amp; Edge Proxy</div>
-                </div>
-              </div>
-              {project.gatewayEngine !== 'nitro' && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSwitchEngine('nitro');
-                  }}
-                  className="rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-violet-500 disabled:opacity-50"
-                >
-                  Use Nitro
-                </button>
-              )}
-            </div>
-            <ul className="mt-4 space-y-1.5 text-xs text-zinc-300">
-              <li className="flex items-center gap-2">
-                <Zap className="h-3.5 w-3.5 text-violet-400" />
-                Generates <code className="text-violet-300">nitro.config.ts</code> with typed <code>routeRules</code>
-              </li>
-              <li className="flex items-center gap-2">
-                <Zap className="h-3.5 w-3.5 text-violet-400" />
-                Built-in H3 middleware for agent lineage headers &amp; telemetry
-              </li>
-              <li className="flex items-center gap-2">
-                <Zap className="h-3.5 w-3.5 text-violet-400" />
-                Live <code>/_tailrail/routes</code> discovery endpoint for sibling agents
-              </li>
-            </ul>
-          </div>
-
-          {/* Nginx Card */}
-          <div
-            onClick={() => setPreviewEngine('nginx')}
-            className={`cursor-pointer rounded-2xl border p-5 transition ${
-              project.gatewayEngine === 'nginx'
-                ? 'border-emerald-500 bg-emerald-500/10 shadow-[0_0_30px_-12px_rgba(16,185,129,0.4)]'
-                : previewEngine === 'nginx'
-                  ? 'border-emerald-500/50 bg-[#171622]'
-                  : 'border-[#2a2838] bg-[#15141e] hover:border-[#3e3b55]'
-            }`}
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-emerald-500/40 bg-emerald-500/15 text-emerald-300">
-                  <Server className="h-5 w-5" />
-                </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-base font-semibold text-white">Nginx</h2>
-                    {project.gatewayEngine === 'nginx' && (
-                      <span className="rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold uppercase text-white">
-                        Active
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-xs text-zinc-400">Battle-tested High-Throughput Reverse Proxy</div>
-                </div>
-              </div>
-              {project.gatewayEngine !== 'nginx' && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSwitchEngine('nginx');
-                  }}
-                  className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
-                >
-                  Use Nginx
-                </button>
-              )}
-            </div>
-            <ul className="mt-4 space-y-1.5 text-xs text-zinc-300">
-              <li className="flex items-center gap-2">
-                <Check className="h-3.5 w-3.5 text-emerald-400" />
-                Generates clean <code className="text-emerald-300">nginx.conf</code> with keepalive upstreams
-              </li>
-              <li className="flex items-center gap-2">
-                <Check className="h-3.5 w-3.5 text-emerald-400" />
-                MCP &amp; Agent SSE optimized (<code>proxy_buffering off</code>, 1h stream timeout)
-              </li>
-              <li className="flex items-center gap-2">
-                <Check className="h-3.5 w-3.5 text-emerald-400" />
-                Minimal memory footprint (~5MB RAM in <code>nginx:alpine</code>)
-              </li>
-            </ul>
-          </div>
-        </div>
-
-        {/* Live Config Viewer */}
-        <div className="overflow-hidden rounded-2xl border border-[#2a2838] bg-[#14131c]">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#242230] bg-[#100f16] px-4 py-2.5">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="mr-2 text-xs font-medium text-zinc-400">
-                Previewing <span className="uppercase text-white">{previewEngine}</span> config:
+        <section className="mt-10">
+          <SectionHead title="Routes">
+            {routes.length > 0 && (
+              <span className="text-ink-3">
+                {liveCount} of {routes.length} live
               </span>
-              {fileNames.map((fname) => (
-                <button
-                  key={fname}
-                  type="button"
-                  onClick={() => setSelectedFile(fname)}
-                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-mono text-xs transition ${
-                    activeFileName === fname
-                      ? 'bg-[#252336] text-white'
-                      : 'text-zinc-400 hover:bg-[#1a1924] hover:text-zinc-200'
-                  }`}
-                >
-                  <FileCode2 className="h-3.5 w-3.5" />
-                  {fname}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={copyFile}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#2c2a3a] px-2.5 py-1 text-xs text-zinc-300 hover:bg-[#1e1d2a]"
-            >
-              {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-              {copied ? 'Copied' : 'Copy file'}
-            </button>
-          </div>
-          <pre className="max-h-[420px] overflow-auto bg-[#0b0a0f] p-4 font-mono text-xs leading-relaxed text-zinc-200">
-            {activeFileContent}
-          </pre>
-        </div>
-
-        {/* Routed Services Table */}
-        {previewBundle && (
-          <div className="overflow-hidden rounded-2xl border border-[#2a2838] bg-[#14131c]">
-            <div className="border-b border-[#242230] px-4 py-3 text-xs font-semibold uppercase tracking-wider text-zinc-400">
-              Active Gateway Routes ({previewBundle.routes.length})
-            </div>
-            <div className="divide-y divide-[#22202d]">
-              {previewBundle.routes.map((r) => (
-                <div key={r.serviceId} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
-                  <div className="flex items-center gap-2.5">
-                    <span className="font-semibold text-white">{r.serviceName}</span>
-                    <span className="rounded bg-[#222030] px-1.5 py-0.5 text-[10px] uppercase text-zinc-300">
-                      {r.kind}
+            )}
+          </SectionHead>
+          {routes.length === 0 ? (
+            <p className="mt-3 text-ink-2">
+              No routes yet. Add a service that’s reached through the gateway and it gets a route here.
+            </p>
+          ) : (
+            <>
+            <ul className="mt-3 divide-y divide-rule rounded-xl border border-rule bg-sheet lg:hidden" aria-label="Routes">
+              {routes.map((r) => {
+                const on = r.state === 'live';
+                return (
+                  <li key={r.id} className="flex flex-col gap-1 px-4 py-3 text-[14px]">
+                    <span className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                      <RouteDot on={on} color={engineVar(project.gatewayEngine)} />
+                      <span className="font-semibold text-ink [overflow-wrap:anywhere]">{r.name}</span>
+                      <span className="text-ink-3">{KIND_LABEL[r.kind]}</span>
                     </span>
-                  </div>
-                  <div className="flex items-center gap-3 font-mono text-[11px] text-zinc-400">
-                    <span>{r.upstream}</span>
-                    <span>→</span>
-                    <a
-                      href={r.publicUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-violet-300 hover:underline"
-                    >
-                      {r.publicUrl}
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
-                  </div>
-                </div>
-              ))}
-              {previewBundle.routes.length === 0 && (
-                <div className="px-4 py-6 text-center text-xs text-zinc-500">
-                  No gateway-routed services yet. Services using Tailscale Sidecar bypass the shared gateway.
-                </div>
-              )}
+                    <span className={`pl-[1.375rem] font-medium ${on ? 'text-ok' : 'text-ink-2'}`}>{ROUTE_STATE_LABEL[r.state]}</span>
+                    {on ? (
+                      <a href={r.href} target="_blank" rel="noreferrer" className="pl-[1.375rem] font-mono text-[13px] [overflow-wrap:anywhere]">
+                        {r.path}
+                      </a>
+                    ) : (
+                      <span className="pl-[1.375rem] font-mono text-[13px] text-ink-3 [overflow-wrap:anywhere]">{r.path}</span>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+            <div className="mt-3 hidden overflow-x-auto rounded-xl border border-rule bg-sheet lg:block">
+              <table className="w-full min-w-[44rem] text-left text-[14px]">
+                <thead className="border-b border-rule text-ink-3">
+                  <tr>
+                    <th scope="col" className="px-4 py-2.5 font-semibold">Service</th>
+                    <th scope="col" className="px-4 py-2.5 font-semibold">Address on your tailnet</th>
+                    <th scope="col" className="px-4 py-2.5 font-semibold">Upstream</th>
+                    <th scope="col" className="px-4 py-2.5 font-semibold">State</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-rule">
+                  {routes.map((r) => {
+                    const on = r.state === 'live';
+                    return (
+                      <tr key={r.id}>
+                        <td className="px-4 py-3">
+                          <span className="flex items-center gap-2.5">
+                            <RouteDot on={on} color={engineVar(project.gatewayEngine)} />
+                            <span className="font-semibold text-ink">{r.name}</span>
+                            <span className="text-ink-3">{KIND_LABEL[r.kind]}</span>
+                          </span>
+                        </td>
+                        <td className="px-4 py-3">
+                          {on ? (
+                            <a href={r.href} target="_blank" rel="noreferrer" className="font-mono text-[13px]">
+                              {r.address}
+                            </a>
+                          ) : (
+                            <span className="font-mono text-[13px] text-ink-3">{r.address}</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          {r.upstream ? (
+                            <span className="font-mono text-[13px] text-ink-2">{r.upstream}</span>
+                          ) : (
+                            <span className="text-[13px] text-ink-3">
+                              {r.state === 'live' ? 'Set when it starts' : UPSTREAM_FALLBACK[r.state]}
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          <span className={`font-medium ${on ? 'text-ok' : 'text-ink-2'}`}>{ROUTE_STATE_LABEL[r.state]}</span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
+            </>
+          )}
+        </section>
+
+        <section className="mt-12">
+          <SectionHead title="Engine" />
+          <div className="mt-3 grid gap-4 md:grid-cols-2">
+            {ENGINES.map((eng) => {
+              const active = project.gatewayEngine === eng.key;
+              const color = engineVar(eng.key);
+              return (
+                <section
+                  key={eng.key}
+                  aria-label={engineName(eng.key)}
+                  className="flex flex-col rounded-xl border bg-sheet p-5 md:row-span-2 md:grid md:grid-rows-subgrid md:gap-y-0"
+                  style={{ borderColor: active ? color : 'var(--color-rule)', boxShadow: active ? `0 0 0 1px ${color}` : undefined }}
+                >
+                  <div className="pb-4">
+                    <div className="flex items-center justify-between gap-3">
+                      <h3 className="font-display text-[1rem] leading-tight font-semibold text-ink">{engineName(eng.key)}</h3>
+                      {active && <LineBullet color={color}>In use</LineBullet>}
+                    </div>
+                    <p className="mt-1 text-ink-2">{eng.tagline}</p>
+                    <ul className="mt-3 flex flex-col gap-1.5 text-[14px] text-ink-2">
+                      {eng.points.map((pt, i) => (
+                        <li key={i} className="flex gap-2.5">
+                          <span
+                            aria-hidden="true"
+                            className="mt-[0.45em] h-2 w-2 shrink-0 rounded-full"
+                            style={{ boxShadow: `inset 0 0 0 2px ${color}` }}
+                          />
+                          <span>{pt}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                  {active ? (
+                    <div className="mt-auto flex flex-wrap items-center border-t border-rule pt-4 md:mt-0">
+                      <span className="text-[13px] text-ink-3">
+                        {live ? `Serving on port ${project.gatewayPort}.` : `Serves on port ${project.gatewayPort} once started.`}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="mt-auto flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-rule pt-4 md:mt-0">
+                      <Button disabled={busy} onClick={() => void onSwitchEngine(eng.key)}>
+                        Switch to {engineName(eng.key)}
+                      </Button>
+                      <span className="text-[13px] text-ink-3">Rewrites every route and restarts the proxy.</span>
+                    </div>
+                  )}
+                </section>
+              );
+            })}
           </div>
-        )}
+        </section>
+
+        <section className="mt-12">
+          <SectionHead title="Preview config">
+            <SegmentedControl
+              aria-label="Preview config for"
+              value={previewEngine}
+              onValueChange={(v) => v && setPreviewEngine(v as GatewayEngine)}
+            >
+              <SegmentedControlIndicator />
+              <SegmentedControlItem value="nitro">Nitro</SegmentedControlItem>
+              <SegmentedControlItem value="nginx">Nginx</SegmentedControlItem>
+            </SegmentedControl>
+          </SectionHead>
+
+          {previewState === 'error' && !shown ? (
+            <div className="mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-rule bg-sheet p-4">
+              <p className="text-ink-2">Couldn’t generate the {engineName(previewEngine)} config.</p>
+              <Button data-size="sm" onClick={() => setRetry((n) => n + 1)}>
+                Try again
+              </Button>
+            </div>
+          ) : !shown || !activeFileName ? (
+            <p className="mt-3 text-ink-3" aria-live="polite">
+              Generating the {engineName(previewEngine)} config
+            </p>
+          ) : (
+            <>
+            {previewState === 'error' && (
+              <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-[14px]" role="status">
+                <span className="text-ink-2">Couldn’t refresh the config, so this is the last version generated.</span>
+                <Button data-size="sm" onClick={() => setRetry((n) => n + 1)}>
+                  Try again
+                </Button>
+              </div>
+            )}
+            <div className="mt-3 overflow-hidden rounded-xl border border-rule bg-sheet">
+              <div className="flex items-center gap-2 border-b border-rule p-2">
+                <Select
+                  value={activeFileName}
+                  onValueChange={(v) => v && setSelectedFile(v)}
+                  items={fileNames.map((f) => ({ value: f, label: f }))}
+                >
+                  <SelectTrigger
+                    aria-label={`${engineName(previewEngine)} config file`}
+                    className="min-w-0 flex-1 justify-between font-mono text-[13px] sm:max-w-sm"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {fileNames.map((f) => (
+                      <SelectItem key={f} value={f} className="font-mono text-[13px]">
+                        {f}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <span className="hidden text-[13px] text-ink-3 sm:inline">
+                  {fileNames.length} {fileNames.length === 1 ? 'file' : 'files'}
+                </span>
+                <CopyButton
+                  text={shown.files[activeFileName]}
+                  label={`Copy ${activeFileName}`}
+                  size="md"
+                  className="ml-auto"
+                />
+              </div>
+              <pre className="max-h-[28rem] overflow-auto bg-well p-4 font-mono text-[13px] leading-relaxed text-ink-2">
+                {shown.files[activeFileName]}
+              </pre>
+            </div>
+            </>
+          )}
+        </section>
       </div>
     </div>
   );

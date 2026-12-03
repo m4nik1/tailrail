@@ -5,6 +5,13 @@ export type ServiceKind = 'app' | 'agent' | 'mcp' | 'database' | 'gateway';
 export type ServiceStatus = 'running' | 'deploying' | 'stopped' | 'failed' | 'idle';
 export type SourceType = 'image' | 'local' | 'git' | 'inline';
 export type EdgeRelation = 'routes_to' | 'deployed_by' | 'connects_to' | 'mcp_client';
+export type ProjectType =
+  | 'web-app'
+  | 'api-service'
+  | 'ai-agent'
+  | 'mcp-server'
+  | 'static-site'
+  | 'custom-docker';
 
 export interface Project {
   id: string;
@@ -16,9 +23,35 @@ export interface Project {
   gatewayPort: number;
   gatewayContainerId: string | null;
   gatewayStatus: ServiceStatus;
+  appliedGatewayRoutes: GatewayRoute[];
   tailnetDomain: string;
+  projectType: ProjectType;
+  githubUrl: string | null;
+  githubBranch: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ProjectServiceSummary {
+  id: string;
+  name: string;
+  slug: string;
+  kind: ServiceKind;
+  status: ServiceStatus;
+  sourceType: SourceType;
+  sourceRef: string;
+  exposureMode: ExposureMode;
+  containerId: string | null;
+  publicUrl: string;
+  internalPort: number;
+}
+
+export interface ProjectSummary extends Project {
+  serviceCount: number;
+  runningCount: number;
+  containerCount: number;
+  primaryUrl: string | null;
+  services: ProjectServiceSummary[];
 }
 
 export interface AgentConfig {
@@ -41,6 +74,7 @@ export interface Service {
   status: ServiceStatus;
   sourceType: SourceType;
   sourceRef: string;
+  gitBranch?: string | null;
   inlineFiles: Record<string, string> | null;
   internalPort: number;
   hostPort: number | null;
@@ -111,19 +145,40 @@ export interface SystemStatus {
   workspaceRoot: string;
 }
 
+export interface GatewayRoute {
+  serviceId: string;
+  serviceName: string;
+  slug: string;
+  kind: ServiceKind;
+  upstream: string;
+  publicUrl: string;
+  exposureMode: ExposureMode;
+}
+
 export interface GeneratedGatewayBundle {
   engine: GatewayEngine;
   projectId: string;
   gatewayPort: number;
   entryFile: string;
   files: Record<string, string>;
-  routes: Array<{
-    serviceId: string;
-    serviceName: string;
-    slug: string;
-    kind: ServiceKind;
-    upstream: string;
-    publicUrl: string;
-    exposureMode: ExposureMode;
-  }>;
+  routes: GatewayRoute[];
+}
+
+export interface GitHubInspectResult {
+  repoUrl: string;
+  owner: string;
+  repo: string;
+  defaultBranch: string;
+  branches: string[];
+  description: string | null;
+  isPrivate: boolean;
+  reachable: boolean;
+  detectedType: ProjectType;
+  detectedRuntime: string;
+  hasDockerfile: boolean;
+  suggestedPort: number;
+  suggestedName: string;
+  suggestedKind: ServiceKind;
+  suggestedEnvKeys: string[];
+  note?: string;
 }

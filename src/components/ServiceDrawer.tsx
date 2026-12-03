@@ -1,71 +1,131 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Bot, Eye, EyeOff, Play, Plus, RefreshCw, RotateCcw, RotateCw, Shield, Square, Trash2, X } from 'lucide-react';
 import {
-  Bot,
-  Check,
-  Copy,
-  Eye,
-  EyeOff,
-  GitBranch,
-  KeyRound,
-  Layers,
-  Network,
-  Play,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-  Save,
-  Shield,
-  Sparkles,
-  Square,
-  Terminal,
-  Trash2,
-  X,
-} from 'lucide-react';
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@ui-sdk/react/alert-dialog';
+import { Button } from '@ui-sdk/react/button';
+import { Drawer, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from '@ui-sdk/react/drawer';
+import { Field, FieldDescription, FieldLabel } from '@ui-sdk/react/field';
+import { Input } from '@ui-sdk/react/input';
+import { RadioGroup } from '@ui-sdk/react/radio';
+import {
+  SegmentedControl,
+  SegmentedControlIndicator,
+  SegmentedControlItem,
+} from '@ui-sdk/react/segmented-control';
+import { Switch, SwitchThumb } from '@ui-sdk/react/switch';
+import { Tabs, TabsList, TabsPanel, TabsTab } from '@ui-sdk/react/tabs';
+import {
+  Timeline,
+  TimelineConnector,
+  TimelineDescription,
+  TimelineItem,
+  TimelineMarker,
+  TimelineTime,
+  TimelineTitle,
+} from '@ui-sdk/react/timeline';
 import { api } from '../api';
 import type { Deployment, ExposureMode, Project, Service } from '../../shared/types';
+import {
+  Callout,
+  ChoiceCard,
+  CopyButton,
+  engineName,
+  engineVar,
+  isGatewayRouted,
+  KIND_LABEL,
+  KindIcon,
+  LineBullet,
+  livePublicUrl,
+  ROUTE_STATE_LABEL,
+  routeState,
+  StatusText,
+} from './ui';
 
 interface ServiceDrawerProps {
   project: Project;
-  service: Service;
+  service: Service | null;
+  gatewayBusy?: boolean;
   onClose: () => void;
   onRefresh: () => void;
+  onDeployGateway: () => Promise<void>;
   onSpawnChildAgent: (parentAgentName: string) => void;
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
 }
 
+export function ServiceDrawer({ service, ...rest }: ServiceDrawerProps) {
+  const lastService = useRef<Service | null>(service);
+  if (service) lastService.current = service;
+  const shown = service ?? lastService.current;
+
+  return (
+    <Drawer
+      side="right"
+      modal={false}
+      open={!!service}
+      onOpenChange={(open) => {
+        if (!open) rest.onClose();
+      }}
+    >
+      <DrawerContent
+        initialFocus="content"
+        className="w-[min(36rem,100vw)] max-w-[100vw] overflow-x-hidden shadow-[var(--ui-shadow)]"
+      >
+        {shown && <DrawerBody key={shown.id} service={shown} {...rest} />}
+      </DrawerContent>
+    </Drawer>
+  );
+}
+
 type TabKey = 'deployments' | 'logs' | 'variables' | 'networking' | 'agent';
 
-export function ServiceDrawer({
+function formatTime(iso: string) {
+  const d = new Date(iso);
+  return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
+function DrawerBody({
   project,
   service,
-  onClose,
+  gatewayBusy = false,
   onRefresh,
+  onDeployGateway,
   onSpawnChildAgent,
   onToast,
-}: ServiceDrawerProps) {
+}: Omit<ServiceDrawerProps, 'service'> & { service: Service }) {
+  const envIdRef = useRef(0);
+  const nextEnvId = () => `env-${++envIdRef.current}`;
+
   const [tab, setTab] = useState<TabKey>('deployments');
   const [deployments, setDeployments] = useState<Deployment[]>([]);
-  const [logs, setLogs] = useState<{ containerLogs: string; deploymentLogs: string }>({
-    containerLogs: '',
-    deploymentLogs: '',
-  });
+  const [logs, setLogs] = useState({ containerLogs: '', deploymentLogs: '' });
   const [logMode, setLogMode] = useState<'container' | 'build'>('container');
   const [sidecarFiles, setSidecarFiles] = useState<{ composeYaml: string; serveJson: string } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
-  // Env vars state
-  const [envPairs, setEnvPairs] = useState<Array<{ key: string; value: string }>>([]);
+  const [envPairs, setEnvPairs] = useState<Array<{ id: string; key: string; value: string }>>([]);
   const [showSecrets, setShowSecrets] = useState(false);
 
-  // Networking state
   const [exposureMode, setExposureMode] = useState<ExposureMode>(service.exposureMode);
   const [tsHostname, setTsHostname] = useState(service.tailscaleHostname || service.slug);
-  const [internalPort, setInternalPort] = useState(service.internalPort);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [internalPort, setInternalPort] = useState(String(service.internalPort));
 
-  // Agent state
   const [agentRole, setAgentRole] = useState(service.agentConfig?.role || '');
   const [canDeployAgents, setCanDeployAgents] = useState(service.agentConfig?.canDeployAgents ?? false);
+
+  const isAgent = service.kind === 'agent' || service.kind === 'mcp' || !!service.agentConfig;
+  const line =
+    service.exposureMode === 'tailscale-sidecar'
+      ? 'var(--color-sidecar)'
+      : service.kind === 'database'
+        ? 'var(--color-ink-3)'
+        : engineVar(project.gatewayEngine);
 
   const loadDetails = async () => {
     try {
@@ -74,18 +134,19 @@ export function ServiceDrawer({
       setLogs(res.logs);
       setSidecarFiles(res.sidecarFiles);
     } catch {
-      // ignore transient errors
+      // transient; the next refresh tries again
     }
   };
 
   useEffect(() => {
-    setEnvPairs(Object.entries(service.env || {}).map(([key, value]) => ({ key, value })));
+    setEnvPairs(Object.entries(service.env || {}).map(([key, value]) => ({ id: nextEnvId(), key, value })));
     setExposureMode(service.exposureMode);
     setTsHostname(service.tailscaleHostname || service.slug);
-    setInternalPort(service.internalPort);
+    setInternalPort(String(service.internalPort));
     setAgentRole(service.agentConfig?.role || '');
     setCanDeployAgents(service.agentConfig?.canDeployAgents ?? false);
-    loadDetails();
+    void loadDetails();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [service.id, service.updatedAt]);
 
   const handleAction = async (action: 'start' | 'stop' | 'restart' | 'redeploy' | 'delete') => {
@@ -93,11 +154,7 @@ export function ServiceDrawer({
     try {
       const res = await api.serviceAction(service.id, action);
       onToast(res.message, res.ok ? 'ok' : 'err');
-      if (action === 'delete') {
-        onClose();
-      } else {
-        await loadDetails();
-      }
+      if (action !== 'delete') await loadDetails();
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'err');
@@ -110,16 +167,10 @@ export function ServiceDrawer({
     setBusy('vars');
     try {
       const envObj: Record<string, string> = {};
-      for (const p of envPairs) {
-        if (p.key.trim()) envObj[p.key.trim()] = p.value;
-      }
+      for (const p of envPairs) if (p.key.trim()) envObj[p.key.trim()] = p.value;
       await api.updateService(service.id, { env: envObj });
-      if (redeploy) {
-        await api.serviceAction(service.id, 'redeploy');
-        onToast('Saved variables and redeployed service');
-      } else {
-        onToast('Saved environment variables');
-      }
+      if (redeploy) await api.serviceAction(service.id, 'redeploy');
+      onToast(redeploy ? 'Variables saved, redeploying' : 'Variables saved');
       onRefresh();
       await loadDetails();
     } catch (err) {
@@ -137,7 +188,7 @@ export function ServiceDrawer({
         tailscaleHostname: tsHostname.trim() || service.slug,
         internalPort: Number(internalPort) || 3000,
       });
-      onToast('Updated networking settings');
+      onToast('Networking saved');
       onRefresh();
       await loadDetails();
     } catch (err) {
@@ -157,7 +208,7 @@ export function ServiceDrawer({
           canDeployAgents,
         },
       });
-      onToast('Updated agent MCP permissions');
+      onToast('Agent settings saved');
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'err');
@@ -166,467 +217,446 @@ export function ServiceDrawer({
     }
   };
 
-  const copyText = (key: string, text: string) => {
-    navigator.clipboard.writeText(text).catch(() => {});
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey(null), 1500);
-  };
-
-  const tabs: Array<{ key: TabKey; label: string; icon: React.ReactNode }> = [
-    { key: 'deployments', label: 'Deployments', icon: <Layers className="h-3.5 w-3.5" /> },
-    { key: 'logs', label: 'Logs', icon: <Terminal className="h-3.5 w-3.5" /> },
-    { key: 'variables', label: 'Variables', icon: <KeyRound className="h-3.5 w-3.5" /> },
-    { key: 'networking', label: 'Networking', icon: <Network className="h-3.5 w-3.5" /> },
-    { key: 'agent', label: 'Agent / MCP', icon: <Bot className="h-3.5 w-3.5" /> },
-  ];
+  const running = service.status === 'running';
 
   return (
-    <div className="fixed inset-y-0 right-0 z-40 flex w-full max-w-[540px] flex-col border-l border-[#2a2838] bg-[#13121b] shadow-2xl">
-      {/* Header */}
-      <div className="flex items-start justify-between gap-3 border-b border-[#242230] px-5 py-4">
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex items-start justify-between gap-3 px-5 pt-4 pb-3">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <h2 className="truncate text-base font-semibold text-white">{service.name}</h2>
-            <span className="rounded-md border border-[#2f2d40] bg-[#1b1a26] px-2 py-0.5 text-[11px] font-medium capitalize text-zinc-300">
-              {service.kind}
-            </span>
-          </div>
-          <div className="mt-1 flex items-center gap-2 font-mono text-xs text-zinc-400">
-            <span className="truncate">{service.publicUrl || service.sourceRef}</span>
-            {service.publicUrl && (
-              <button
-                type="button"
-                onClick={() => copyText('url', service.publicUrl)}
-                className="shrink-0 text-zinc-500 hover:text-zinc-200"
-              >
-                {copiedKey === 'url' ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-              </button>
-            )}
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="rounded-lg p-1.5 text-zinc-400 hover:bg-[#1f1e2c] hover:text-white"
-        >
-          <X className="h-4 w-4" />
-        </button>
-      </div>
-
-      {/* Action Bar */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-[#242230] bg-[#100f16] px-5 py-2.5">
-        <button
-          type="button"
-          disabled={!!busy}
-          onClick={() => handleAction('redeploy')}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-violet-500 disabled:opacity-50"
-        >
-          <Play className="h-3.5 w-3.5" />
-          {busy === 'redeploy' ? 'Deploying...' : service.status === 'running' ? 'Redeploy' : 'Deploy'}
-        </button>
-        <button
-          type="button"
-          disabled={!!busy || service.status !== 'running'}
-          onClick={() => handleAction('restart')}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-[#2d2b3d] bg-[#191823] px-2.5 py-1.5 text-xs text-zinc-200 hover:border-zinc-500 disabled:opacity-40"
-        >
-          <RotateCcw className="h-3.5 w-3.5" />
-          Restart
-        </button>
-        <button
-          type="button"
-          disabled={!!busy || service.status !== 'running'}
-          onClick={() => handleAction('stop')}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-[#2d2b3d] bg-[#191823] px-2.5 py-1.5 text-xs text-zinc-200 hover:border-zinc-500 disabled:opacity-40"
-        >
-          <Square className="h-3.5 w-3.5" />
-          Stop
-        </button>
-        <div className="flex-1" />
-        <button
-          type="button"
-          disabled={!!busy}
-          onClick={() => handleAction('delete')}
-          className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-          Remove
-        </button>
-      </div>
-
-      {/* Railway Tabs */}
-      <div className="flex items-center gap-1 border-b border-[#242230] px-4 pt-2">
-        {tabs.map((t) => (
-          <button
-            key={t.key}
-            type="button"
-            onClick={() => setTab(t.key)}
-            className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition ${
-              tab === t.key
-                ? 'border-violet-500 text-white'
-                : 'border-transparent text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            {t.icon}
-            {t.label}
-          </button>
-        ))}
-      </div>
-
-      {/* Body */}
-      <div className="flex-1 overflow-y-auto p-5">
-        {service.lastError && (
-          <div className="mb-4 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
-            <div className="font-semibold text-rose-300">Last deployment error</div>
-            <div className="mt-1 font-mono">{service.lastError}</div>
-          </div>
-        )}
-
-        {tab === 'deployments' && (
-          <div className="space-y-3">
-            <div className="rounded-lg border border-[#262433] bg-[#171620] p-3.5 text-xs">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <div className="text-zinc-500">Source</div>
-                  <div className="mt-0.5 truncate font-mono text-zinc-200">{service.sourceRef || service.sourceType}</div>
-                </div>
-                <div>
-                  <div className="text-zinc-500">Gateway Engine</div>
-                  <div className="mt-0.5 font-medium uppercase text-violet-300">
-                    {service.exposureMode === 'tailscale-sidecar' ? 'Tailscale Sidecar' : project.gatewayEngine}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-zinc-500">Container ID</div>
-                  <div className="mt-0.5 font-mono text-zinc-200">{service.containerId || 'not started'}</div>
-                </div>
-                <div>
-                  <div className="text-zinc-500">Port Mapping</div>
-                  <div className="mt-0.5 font-mono text-zinc-200">
-                    {service.hostPort ?? '—'} → {service.internalPort}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div className="text-xs font-medium uppercase tracking-wider text-zinc-500">History</div>
-            {deployments.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-[#2a2838] p-6 text-center text-xs text-zinc-400">
-                No deployments yet. Click <span className="text-violet-300">Deploy</span> above to build &amp; launch this container.
-              </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <DrawerTitle className="truncate">{service.name}</DrawerTitle>
+            {service.exposureMode === 'tailscale-sidecar' ? (
+              <LineBullet color="var(--color-sidecar)">Sidecar</LineBullet>
+            ) : service.kind === 'database' ? (
+              <LineBullet color="var(--color-ink-3)" hollow>
+                Direct TCP
+              </LineBullet>
             ) : (
-              deployments.map((dep) => (
-                <div key={dep.id} className="rounded-lg border border-[#262433] bg-[#16151f] p-3.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`h-2 w-2 rounded-full ${
-                          dep.status === 'success'
-                            ? 'bg-emerald-400'
-                            : dep.status === 'failed'
-                              ? 'bg-rose-500'
-                              : 'bg-amber-400 animate-pulse'
-                        }`}
-                      />
-                      <span className="text-xs font-semibold capitalize text-white">{dep.status}</span>
-                      <span className="rounded bg-[#222030] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
-                        {dep.gatewayEngine}
-                      </span>
-                    </div>
-                    <span className="text-[11px] text-zinc-500">
-                      via <span className="text-zinc-300">{dep.triggeredBy}</span>
-                    </span>
-                  </div>
-                  <pre className="mt-2.5 max-h-40 overflow-auto rounded-md bg-[#0e0d12] p-2.5 font-mono text-[11px] leading-relaxed text-zinc-300">
-                    {dep.logs || '(no logs)'}
-                  </pre>
-                </div>
-              ))
+              <LineBullet color={line}>{engineName(project.gatewayEngine)}</LineBullet>
             )}
           </div>
-        )}
-
-        {tab === 'logs' && (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="inline-flex rounded-lg border border-[#2a2838] bg-[#0f0e14] p-0.5">
-                <button
-                  type="button"
-                  onClick={() => setLogMode('container')}
-                  className={`rounded-md px-3 py-1 text-xs font-medium ${
-                    logMode === 'container' ? 'bg-[#252336] text-white' : 'text-zinc-400'
-                  }`}
-                >
-                  Runtime Logs
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLogMode('build')}
-                  className={`rounded-md px-3 py-1 text-xs font-medium ${
-                    logMode === 'build' ? 'bg-[#252336] text-white' : 'text-zinc-400'
-                  }`}
-                >
-                  Build Logs
-                </button>
+          <DrawerDescription className="mt-1 flex items-center gap-1.5 text-[13px]">
+            <KindIcon kind={service.kind} className="h-3.5 w-3.5" />
+            <span>
+                {KIND_LABEL[service.kind]} on <span className="font-mono">:{service.internalPort}</span>
+              </span>
+          </DrawerDescription>
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          <AlertDialog>
+            <AlertDialogTrigger data-variant="ghost" aria-label={`Remove ${service.name}`} disabled={!!busy} className="text-ink-3 hover:text-bad">
+              <Trash2 aria-hidden="true" />
+            </AlertDialogTrigger>
+            <AlertDialogBackdrop />
+            <AlertDialogContent className="w-[min(26rem,calc(100vw-2rem))]">
+              <div className="flex flex-col gap-2">
+                <AlertDialogTitle>Remove {service.name}?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  Stops its container, removes it from the gateway and deletes its deployment history.
+                </AlertDialogDescription>
               </div>
-              <button
-                type="button"
-                onClick={loadDetails}
-                className="inline-flex items-center gap-1 rounded-md border border-[#2a2838] px-2.5 py-1 text-xs text-zinc-300 hover:bg-[#1d1c28]"
-              >
-                <RefreshCw className="h-3 w-3" />
-                Refresh
-              </button>
+              <div className="flex justify-end gap-2">
+                <AlertDialogClose>Keep service</AlertDialogClose>
+                <AlertDialogClose
+                  value="confirm"
+                  data-variant="destructive"
+                  data-agent-confirm="Removes the service and its container"
+                  onClick={() => void handleAction('delete')}
+                >
+                  Remove service
+                </AlertDialogClose>
+              </div>
+            </AlertDialogContent>
+          </AlertDialog>
+          <DrawerClose aria-label="Close" data-variant="ghost">
+            <X aria-hidden="true" />
+          </DrawerClose>
+        </div>
+      </div>
+
+      {(() => {
+        const liveUrl = livePublicUrl(service, project);
+        const displayUrl = liveUrl ?? service.publicUrl;
+        if (!displayUrl) return null;
+        const gatewayRouted = isGatewayRouted(service, project);
+        const state = routeState(service, project);
+        const notLiveGateway = gatewayRouted && state !== 'live';
+        const showGatewayAction = notLiveGateway && (state === 'gateway' || state === 'reload');
+        return (
+          <div className="mx-5">
+            {notLiveGateway && <div className="mb-1 text-[12px] text-ink-3">Planned address</div>}
+            <div className="flex items-center gap-1 rounded-md border border-rule bg-well py-0.5 pr-0.5 pl-3">
+              {liveUrl && liveUrl.startsWith('http') ? (
+                <a
+                  href={liveUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="min-w-0 flex-1 truncate font-mono text-[13px]"
+                >
+                  {liveUrl}
+                </a>
+              ) : (
+                <span className={`min-w-0 flex-1 truncate font-mono text-[13px] ${notLiveGateway ? 'text-ink-3' : ''}`}>
+                  {displayUrl}
+                </span>
+              )}
+              <CopyButton text={displayUrl} label="Copy address" />
             </div>
-            <pre className="min-h-[340px] overflow-auto rounded-xl border border-[#252332] bg-[#0b0a0f] p-4 font-mono text-xs leading-relaxed text-zinc-300">
-              {logMode === 'container' ? logs.containerLogs : logs.deploymentLogs}
-            </pre>
+            {notLiveGateway && (
+              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[13px] text-ink-3">{ROUTE_STATE_LABEL[state]}</span>
+                {showGatewayAction && (
+                  <Button
+                    data-size="sm"
+                    disabled={!!busy || gatewayBusy}
+                    onClick={() => void onDeployGateway()}
+                  >
+                    {state === 'gateway' ? <Play aria-hidden="true" /> : <RotateCw aria-hidden="true" />}
+                    {gatewayBusy ? 'Applying' : state === 'gateway' ? 'Start gateway' : 'Reload gateway'}
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
-        )}
+        );
+      })()}
 
-        {tab === 'variables' && (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="text-xs text-zinc-400">
-                Injected into Docker container at runtime. Agents with MCP Deploy enabled also receive{' '}
-                <code className="text-violet-300">TAILRAIL_MCP_URL</code> automatically.
+      <div className="flex flex-wrap items-center gap-2 px-5 pt-3 pb-4">
+        <StatusText status={service.status} className="mr-2 text-[14px]" />
+        <Button data-variant="solid" data-size="sm" disabled={!!busy} onClick={() => void handleAction('redeploy')}>
+          <Play aria-hidden="true" />
+          {busy === 'redeploy' ? 'Deploying' : running ? 'Redeploy' : 'Deploy'}
+        </Button>
+        {running && (
+          <>
+            <Button data-size="sm" disabled={!!busy} onClick={() => void handleAction('restart')}>
+              <RotateCcw aria-hidden="true" />
+              Restart
+            </Button>
+            <Button data-size="sm" disabled={!!busy} onClick={() => void handleAction('stop')}>
+              <Square aria-hidden="true" />
+              Stop
+            </Button>
+          </>
+        )}
+      </div>
+
+      <Tabs value={tab} onValueChange={(v) => v && setTab(v as TabKey)} className="min-h-0 min-w-0 flex-1">
+        <TabsList aria-label="Service details" className="drawer-tabs scroll-x max-w-full shrink-0 px-3">
+          <TabsTab value="deployments">Deploys</TabsTab>
+          <TabsTab value="logs">Logs</TabsTab>
+          <TabsTab value="variables">Variables</TabsTab>
+          <TabsTab value="networking">Network</TabsTab>
+          {isAgent && <TabsTab value="agent">Agent</TabsTab>}
+        </TabsList>
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5" data-drawer-no-drag>
+          {service.lastError && (
+            <div className="mb-5">
+              <Callout tone="bad" title="Last deploy failed">
+                <span className="font-mono text-[13px] break-words">{service.lastError}</span>
+              </Callout>
+            </div>
+          )}
+
+          <TabsPanel value="deployments">
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-[14px]">
+              <div className="min-w-0">
+                <dt className="text-ink-3">Source</dt>
+                <dd className="truncate font-mono text-[13px] text-ink" title={service.sourceRef}>
+                  {service.sourceRef || service.sourceType}
+                </dd>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowSecrets((s) => !s)}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#2a2838] px-2 py-1 text-xs text-zinc-300 hover:bg-[#1c1b26]"
+              <div>
+                <dt className="text-ink-3">Route</dt>
+                <dd className="text-ink">
+                  {service.exposureMode === 'tailscale-sidecar'
+                    ? 'Own tailnet address'
+                    : service.kind === 'database'
+                      ? 'Direct TCP on the host'
+                      : `${engineName(project.gatewayEngine)} gateway`}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-ink-3">Container</dt>
+                <dd className="text-ink">
+                  {service.containerId ? (
+                    <span className="font-mono text-[13px]">{service.containerId.slice(0, 12)}</span>
+                  ) : (
+                    'Not started'
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-ink-3">Ports</dt>
+                <dd className="text-ink">
+                  {service.hostPort ? (
+                    <>
+                      Host <span className="font-mono text-[13px]">{service.hostPort}</span> to container{' '}
+                      <span className="font-mono text-[13px]">{service.internalPort}</span>
+                    </>
+                  ) : (
+                    <>
+                      Container <span className="font-mono text-[13px]">{service.internalPort}</span>
+                    </>
+                  )}
+                </dd>
+              </div>
+            </dl>
+
+            <h3 className="mt-7 mb-3 font-display text-[1rem] font-semibold text-ink">History</h3>
+            {deployments.length === 0 ? (
+              <p className="text-ink-2">Nothing deployed yet. Deploy builds the image and starts the container.</p>
+            ) : (
+              <Timeline aria-label="Deployments" className="deploy-timeline">
+                {deployments.map((dep) => (
+                  <TimelineItem key={dep.id} data-status={dep.status}>
+                    <TimelineMarker />
+                    <TimelineConnector />
+                    <TimelineTitle>
+                      <span className="capitalize">{dep.status}</span>
+                      <span className="font-normal text-ink-3">
+                        {' '}
+                        on {engineName(dep.gatewayEngine)}, by {dep.triggeredBy}
+                      </span>
+                    </TimelineTitle>
+                    <TimelineTime dateTime={dep.startedAt}>{formatTime(dep.startedAt)}</TimelineTime>
+                    <TimelineDescription>
+                      <details>
+                        <summary className="cursor-pointer text-[13px] text-ink-2">Build log</summary>
+                        <pre className="mt-2 max-h-48 overflow-auto rounded-md border border-rule bg-well p-3 font-mono text-[13px] leading-relaxed text-ink-2">
+                          {dep.logs || 'No output'}
+                        </pre>
+                      </details>
+                    </TimelineDescription>
+                  </TimelineItem>
+                ))}
+              </Timeline>
+            )}
+          </TabsPanel>
+
+          <TabsPanel value="logs">
+            <div className="flex items-center justify-between gap-2">
+              <SegmentedControl
+                aria-label="Log source"
+                value={logMode}
+                onValueChange={(v) => v && setLogMode(v as 'container' | 'build')}
               >
-                {showSecrets ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                {showSecrets ? 'Hide' : 'Reveal'}
-              </button>
+                <SegmentedControlIndicator />
+                <SegmentedControlItem value="container">Runtime</SegmentedControlItem>
+                <SegmentedControlItem value="build">Build</SegmentedControlItem>
+              </SegmentedControl>
+              <Button data-size="sm" data-variant="ghost" onClick={() => void loadDetails()}>
+                <RefreshCw aria-hidden="true" />
+                Refresh
+              </Button>
+            </div>
+            <pre className="mt-3 min-h-[22rem] overflow-auto rounded-md border border-rule bg-well p-4 font-mono text-[13px] leading-relaxed text-ink-2">
+              {(logMode === 'container' ? logs.containerLogs : logs.deploymentLogs) || 'No output yet.'}
+            </pre>
+          </TabsPanel>
+
+          <TabsPanel value="variables">
+            <div className="flex items-start justify-between gap-3">
+              <p className="max-w-[46ch] text-[14px] text-ink-2">
+                Set in the container at start. Agents allowed to deploy also get{' '}
+                <code>TAILRAIL_MCP_URL</code>.
+              </p>
+              <Button data-size="sm" data-variant="ghost" onClick={() => setShowSecrets((s) => !s)}>
+                {showSecrets ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
+                {showSecrets ? 'Hide values' : 'Show values'}
+              </Button>
             </div>
 
-            <div className="space-y-2">
-              {envPairs.map((pair, idx) => (
-                <div key={idx} className="flex items-center gap-2">
-                  <input
+            <div className="mt-4 flex flex-col gap-2">
+              {envPairs.length === 0 && <p className="text-ink-3">No variables. PORT is always set.</p>}
+              {envPairs.map((pair) => (
+                <div key={pair.id} className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)_auto] items-center gap-2">
+                  <Input
                     value={pair.key}
+                    aria-label="Variable name"
                     onChange={(e) =>
-                      setEnvPairs((prev) => prev.map((p, i) => (i === idx ? { ...p, key: e.target.value } : p)))
+                      setEnvPairs((prev) => prev.map((p) => (p.id === pair.id ? { ...p, key: e.target.value } : p)))
                     }
-                    placeholder="KEY"
-                    className="w-40 rounded-lg border border-[#2a2838] bg-[#0f0e15] px-2.5 py-1.5 font-mono text-xs text-white focus:border-violet-500 focus:outline-none"
+                    placeholder="NAME"
+                    className="font-mono"
                   />
-                  <input
+                  <Input
                     type={showSecrets ? 'text' : 'password'}
                     value={pair.value}
+                    aria-label={`Value of ${pair.key || 'variable'}`}
                     onChange={(e) =>
-                      setEnvPairs((prev) => prev.map((p, i) => (i === idx ? { ...p, value: e.target.value } : p)))
+                      setEnvPairs((prev) => prev.map((p) => (p.id === pair.id ? { ...p, value: e.target.value } : p)))
                     }
                     placeholder="value"
-                    className="flex-1 rounded-lg border border-[#2a2838] bg-[#0f0e15] px-2.5 py-1.5 font-mono text-xs text-zinc-200 focus:border-violet-500 focus:outline-none"
+                    className="font-mono"
                   />
-                  <button
-                    type="button"
-                    onClick={() => setEnvPairs((prev) => prev.filter((_, i) => i !== idx))}
-                    className="rounded-md p-1.5 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300"
+                  <Button
+                    data-variant="ghost"
+                    aria-label={`Delete ${pair.key || 'variable'}`}
+                    onClick={() => setEnvPairs((prev) => prev.filter((p) => p.id !== pair.id))}
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                    <Trash2 aria-hidden="true" />
+                  </Button>
                 </div>
               ))}
             </div>
 
-            <button
-              type="button"
-              onClick={() => setEnvPairs((prev) => [...prev, { key: '', value: '' }])}
-              className="inline-flex items-center gap-1 rounded-lg border border-dashed border-[#343147] px-3 py-1.5 text-xs text-zinc-300 hover:border-violet-500/60 hover:text-white"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              New Variable
-            </button>
-
-            <div className="flex items-center gap-2 pt-3">
-              <button
-                type="button"
-                disabled={busy === 'vars'}
-                onClick={() => handleSaveVars(false)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#2d2b3d] bg-[#1a1924] px-3 py-1.5 text-xs font-medium text-white hover:border-violet-500/50"
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <Button
+                data-size="sm"
+                data-variant="ghost"
+                onClick={() => setEnvPairs((prev) => [...prev, { id: nextEnvId(), key: '', value: '' }])}
               >
-                <Save className="h-3.5 w-3.5" />
+                <Plus aria-hidden="true" />
+                Add variable
+              </Button>
+              <span className="flex-1" />
+              <Button data-size="sm" disabled={busy === 'vars'} onClick={() => void handleSaveVars(false)}>
                 Save
-              </button>
-              <button
-                type="button"
-                disabled={busy === 'vars'}
-                onClick={() => handleSaveVars(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-violet-500"
+              </Button>
+              <Button data-size="sm" data-variant="solid" disabled={busy === 'vars'} onClick={() => void handleSaveVars(true)}>
+                Save and redeploy
+              </Button>
+            </div>
+          </TabsPanel>
+
+          <TabsPanel value="networking">
+            {service.kind === 'database' ? (
+              <>
+                <h3 className="font-display text-[1rem] font-semibold text-ink">Direct TCP</h3>
+                <p className="mt-1 text-[14px] text-ink-2">
+                  Databases skip the gateway. Connect to the TCP address above from any machine on your tailnet.
+                </p>
+                <Field className="mt-4 max-w-[12rem]">
+                  <FieldLabel>Container port</FieldLabel>
+                  <Input
+                    inputMode="numeric"
+                    value={internalPort}
+                    onChange={(e) => setInternalPort(e.target.value.replace(/[^0-9]/g, ''))}
+                    className="font-mono"
+                  />
+                </Field>
+              </>
+            ) : (
+              <>
+            <Field>
+              <FieldLabel>How it’s reached</FieldLabel>
+              <RadioGroup
+                value={exposureMode}
+                onValueChange={(v) => v && setExposureMode(v as ExposureMode)}
+                className="grid gap-2"
               >
-                <Play className="h-3.5 w-3.5" />
-                Save &amp; Redeploy
-              </button>
-            </div>
-          </div>
-        )}
-
-        {tab === 'networking' && (
-          <div className="space-y-4">
-            <div className="space-y-2">
-              <label className="text-xs font-medium text-zinc-300">Tailscale Exposure Mode</label>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setExposureMode('gateway')}
-                  className={`rounded-xl border p-3 text-left transition ${
-                    exposureMode === 'gateway'
-                      ? 'border-violet-500 bg-violet-500/10'
-                      : 'border-[#2a2838] bg-[#16151f] hover:border-zinc-600'
-                  }`}
-                >
-                  <div className="text-xs font-semibold text-white">
-                    Shared Gateway ({project.gatewayEngine.toUpperCase()})
-                  </div>
-                  <div className="mt-1 text-[11px] text-zinc-400">
-                    Routed through project {project.gatewayEngine} proxy on :{project.gatewayPort}/{service.slug}/
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setExposureMode('tailscale-sidecar')}
-                  className={`rounded-xl border p-3 text-left transition ${
-                    exposureMode === 'tailscale-sidecar'
-                      ? 'border-sky-500 bg-sky-500/10'
-                      : 'border-[#2a2838] bg-[#16151f] hover:border-zinc-600'
-                  }`}
-                >
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-                    <Shield className="h-3.5 w-3.5 text-sky-400" />
-                    Tailscale Sidecar
-                  </div>
-                  <div className="mt-1 text-[11px] text-zinc-400">
-                    Own MagicDNS HTTPS URL: https://{tsHostname}.{project.tailnetDomain}
-                  </div>
-                </button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="text-xs text-zinc-400">Tailscale Sidecar Hostname</label>
-                <input
-                  value={tsHostname}
-                  onChange={(e) => setTsHostname(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-[#2a2838] bg-[#0f0e15] px-3 py-1.5 font-mono text-xs text-white focus:border-violet-500 focus:outline-none"
+                <ChoiceCard
+                  value="gateway"
+                  selected={exposureMode === 'gateway'}
+                  color={engineVar(project.gatewayEngine)}
+                  title={`Through the ${engineName(project.gatewayEngine)} gateway`}
+                  detail={`:${project.gatewayPort}/${service.slug}/`}
                 />
+                <ChoiceCard
+                  value="tailscale-sidecar"
+                  selected={exposureMode === 'tailscale-sidecar'}
+                  color="var(--color-sidecar)"
+                  icon={<Shield className="h-4 w-4 text-sidecar" aria-hidden="true" />}
+                  title="Its own tailnet address"
+                  detail={`https://${tsHostname || service.slug}.${project.tailnetDomain}`}
+                />
+              </RadioGroup>
+            </Field>
+
+            {exposureMode === 'tailscale-sidecar' ? (
+              <div className="mt-4 grid gap-3 min-[400px]:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+                <Field>
+                  <FieldLabel>Tailnet hostname</FieldLabel>
+                  <Input value={tsHostname} onChange={(e) => setTsHostname(e.target.value)} className="font-mono" />
+                </Field>
+                <Field>
+                  <FieldLabel>Container port</FieldLabel>
+                  <Input
+                    inputMode="numeric"
+                    value={internalPort}
+                    onChange={(e) => setInternalPort(e.target.value.replace(/[^0-9]/g, ''))}
+                    className="font-mono"
+                  />
+                </Field>
               </div>
-              <div>
-                <label className="text-xs text-zinc-400">Container Internal Port</label>
-                <input
-                  type="number"
+            ) : (
+              <Field className="mt-4 max-w-[12rem]">
+                <FieldLabel>Container port</FieldLabel>
+                <Input
+                  inputMode="numeric"
                   value={internalPort}
-                  onChange={(e) => setInternalPort(Number(e.target.value))}
-                  className="mt-1 w-full rounded-lg border border-[#2a2838] bg-[#0f0e15] px-3 py-1.5 font-mono text-xs text-white focus:border-violet-500 focus:outline-none"
+                  onChange={(e) => setInternalPort(e.target.value.replace(/[^0-9]/g, ''))}
+                  className="font-mono"
                 />
-              </div>
-            </div>
+              </Field>
+            )}
 
-            <button
-              type="button"
-              disabled={busy === 'net'}
-              onClick={handleSaveNetworking}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-violet-500"
-            >
-              <Save className="h-3.5 w-3.5" />
-              Save Networking
-            </button>
+              </>
+            )}
 
-            {sidecarFiles && (
-              <div className="space-y-2 pt-2">
+            <Button data-variant="solid" className="mt-4" disabled={busy === 'net'} onClick={() => void handleSaveNetworking()}>
+              Save networking
+            </Button>
+
+            {sidecarFiles && service.kind !== 'database' && exposureMode === 'tailscale-sidecar' && (
+              <div className="mt-7">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-zinc-300">
-                    Generated Sidecar <code className="text-sky-300">docker-compose.yml</code>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => copyText('compose', sidecarFiles.composeYaml)}
-                    className="inline-flex items-center gap-1 text-xs text-zinc-400 hover:text-white"
-                  >
-                    {copiedKey === 'compose' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                    Copy
-                  </button>
+                  <h3 className="font-display text-[1rem] font-semibold text-ink">Sidecar compose file</h3>
+                  <CopyButton text={sidecarFiles.composeYaml} label="Copy compose file" />
                 </div>
-                <pre className="max-h-56 overflow-auto rounded-lg border border-[#252332] bg-[#0b0a0f] p-3 font-mono text-[11px] text-zinc-300">
+                <pre className="mt-2 max-h-64 overflow-auto rounded-md border border-rule bg-well p-3 font-mono text-[13px] text-ink-2">
                   {sidecarFiles.composeYaml}
                 </pre>
               </div>
             )}
-          </div>
-        )}
+          </TabsPanel>
 
-        {tab === 'agent' && (
-          <div className="space-y-4">
-            <div className="rounded-xl border border-violet-500/30 bg-violet-500/10 p-3.5 text-xs text-violet-200">
-              <div className="flex items-center gap-1.5 font-semibold text-white">
-                <Sparkles className="h-4 w-4 text-violet-300" />
-                Agent-Deploying-Agent Capabilities
-              </div>
-              <p className="mt-1 leading-relaxed text-violet-200/80">
-                When enabled, TailRail automatically injects <code className="text-white">TAILRAIL_MCP_URL</code> and{' '}
-                <code className="text-white">TAILRAIL_AGENT_NAME</code> into this container so it can call{' '}
-                <code>deploy_agent</code> or <code>switch_gateway_engine</code> over MCP.
-              </p>
-            </div>
+          {isAgent && (
+            <TabsPanel value="agent">
+              {service.agentConfig?.deployedByAgentName && (
+                <p className="mb-4 text-[14px] text-ink-2">
+                  Deployed by <span className="font-semibold text-spawn">{service.agentConfig.deployedByAgentName}</span>
+                </p>
+              )}
+              <Field>
+                <FieldLabel>Role</FieldLabel>
+                <Input
+                  value={agentRole}
+                  onChange={(e) => setAgentRole(e.target.value)}
+                  placeholder="What this agent is for"
+                />
+              </Field>
 
-            {service.agentConfig?.deployedByAgentName && (
-              <div className="flex items-center gap-2 rounded-lg border border-[#2a2838] bg-[#16151f] px-3 py-2 text-xs text-zinc-300">
-                <GitBranch className="h-3.5 w-3.5 text-violet-400" />
-                Deployed by parent agent:{' '}
-                <span className="font-mono font-semibold text-white">{service.agentConfig.deployedByAgentName}</span>
-              </div>
-            )}
-
-            <div>
-              <label className="text-xs text-zinc-400">Agent Role / Description</label>
-              <input
-                value={agentRole}
-                onChange={(e) => setAgentRole(e.target.value)}
-                placeholder="e.g., Coordinates sub-agents for repo triage"
-                className="mt-1 w-full rounded-lg border border-[#2a2838] bg-[#0f0e15] px-3 py-2 text-xs text-white focus:border-violet-500 focus:outline-none"
-              />
-            </div>
-
-            <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[#2a2838] bg-[#16151f] p-3.5">
-              <input
-                type="checkbox"
-                checked={canDeployAgents}
-                onChange={(e) => setCanDeployAgents(e.target.checked)}
-                className="mt-0.5 accent-violet-500"
-              />
-              <div>
-                <div className="text-xs font-semibold text-white">Allow this agent to deploy child agents</div>
-                <div className="mt-0.5 text-[11px] text-zinc-400">
-                  Injects TailRail&apos;s tailnet MCP endpoint so this agent can recursively spin up sibling/child agents.
+              <Field className="mt-4 rounded-md border border-rule p-3.5">
+                <div className="flex items-start justify-between gap-4">
+                  <div>
+                    <FieldLabel className="text-ink">Can deploy other agents</FieldLabel>
+                    <FieldDescription>
+                      Gives the container <code>TAILRAIL_MCP_URL</code> and <code>TAILRAIL_AGENT_NAME</code> so it can
+                      call <code>deploy_agent</code>.
+                    </FieldDescription>
+                  </div>
+                  <Switch checked={canDeployAgents} onCheckedChange={setCanDeployAgents}>
+                    <SwitchThumb />
+                  </Switch>
                 </div>
-              </div>
-            </label>
+              </Field>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={busy === 'agent'}
-                onClick={handleSaveAgent}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-violet-500"
-              >
-                <Save className="h-3.5 w-3.5" />
-                Save Agent Settings
-              </button>
-              <button
-                type="button"
-                onClick={() => onSpawnChildAgent(service.name)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/15 px-3.5 py-1.5 text-xs font-medium text-violet-200 hover:bg-violet-500/25"
-              >
-                <Bot className="h-3.5 w-3.5" />
-                Deploy Child Agent as {service.name}
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
+              <div className="mt-4 flex flex-wrap gap-2">
+                <Button data-variant="solid" disabled={busy === 'agent'} onClick={() => void handleSaveAgent()}>
+                  Save agent
+                </Button>
+                <Button onClick={() => onSpawnChildAgent(service.name)}>
+                  <Bot aria-hidden="true" />
+                  Deploy a child agent
+                </Button>
+              </div>
+            </TabsPanel>
+          )}
+        </div>
+      </Tabs>
     </div>
   );
 }

@@ -145,31 +145,172 @@ async function awaitContainer(id: string, probe?: (container: ContainerInfo) => 
   throw new Error(`Container did not become ready${detail ? `: ${detail}` : ''}\n${logs}`);
 }
 
-function autoDockerfileForDir(dirPath: string, internalPort: number): string {
-  if (fs.existsSync(path.join(dirPath, 'package.json'))) {
-    return `FROM node:22-alpine
+interface PackageJson {
+  main?: string;
+  scripts?: Record<string, string>;
+  dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
+}
+
+function readJson<T>(file: string): T | null {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+function readText(file: string): string {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+/** An nginx server block that serves /usr/share/nginx/html on the service port, with SPA fallback. */
+function nginxStaticConfig(internalPort: number): string {
+  const lines = [
+    'server {',
+    `  listen ${internalPort};`,
+    '  root /usr/share/nginx/html;',
+    '  index index.html;',
+    '  location / { try_files $uri $uri/ /index.html; }',
+    '}',
+  ];
+  return `RUN printf '%s\\n' ${lines.map((line) => `'${line}'`).join(' ')} > /etc/nginx/conf.d/default.conf`;
+}
+
+function nodeDockerfile(dirPath: string, internalPort: number): string {
+  const pkg = readJson<PackageJson>(path.join(dirPath, 'package.json')) ?? {};
+  const scripts = pkg.scripts ?? {};
+  const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+  const exists = (file: string) => fs.existsSync(path.join(dirPath, file));
+  const pm = exists('pnpm-lock.yaml') ? 'pnpm' : exists('yarn.lock') ? 'yarn' : 'npm';
+  const install = pm === 'pnpm'
+    ? 'RUN corepack enable && (pnpm install --frozen-lockfile || pnpm install --no-frozen-lockfile)'
+    : pm === 'yarn'
+      ? 'RUN corepack enable && (yarn install --frozen-lockfile || yarn install)'
+      : `RUN ${exists('package-lock.json') ? 'npm ci || npm install' : 'npm install'}`;
+  const run = (script: string) => (pm === 'npm' ? `npm run ${script}` : `${pm} run ${script}`);
+  const header = `FROM node:22-alpine${scripts.build ? ' AS build' : ''}
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 CI=true
 WORKDIR /app
-COPY package*.json ./
-RUN npm install --omit=dev
 COPY . .
+${install}
+${scripts.build ? `RUN ${run('build')}\n` : ''}`;
+
+  // Vite single-page apps without a server runtime are built and served as static files.
+  const serverDeps = ['express', 'fastify', 'hono', 'koa', '@nestjs/core', 'next', 'nuxt', '@remix-run/serve',
+    '@react-router/serve', '@sveltejs/adapter-node', '@astrojs/node'];
+  const start = scripts.start?.trim() ?? '';
+  const viteOnlyStart = !start || /^vite(?:\s+preview)?(?:\s|$)/.test(start);
+  if ('vite' in deps && scripts.build && viteOnlyStart && !serverDeps.some((dep) => dep in deps)) {
+    return `${header}
+FROM nginx:alpine
+COPY --from=build /app/dist /usr/share/nginx/html
+${nginxStaticConfig(internalPort)}
 EXPOSE ${internalPort}
-ENV PORT=${internalPort}
-CMD ["npm", "start"]
 `;
   }
-  if (fs.existsSync(path.join(dirPath, 'requirements.txt'))) {
-    return `FROM python:3.12-slim
-WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-COPY . .
+
+  let cmd: string;
+  if (start) {
+    cmd = pm === 'npm' ? '["npm", "start"]' : `["${pm}", "run", "start"]`;
+  } else {
+    const entry = pkg.main && exists(pkg.main) ? pkg.main
+      : ['server.js', 'server.mjs', 'index.js', 'index.mjs', 'app.js', 'main.js', 'src/index.js', 'src/server.js']
+        .find(exists) ?? (scripts.build ? 'dist/index.js' : pkg.main || 'index.js');
+    cmd = `["node", ${JSON.stringify(entry)}]`;
+  }
+  return `${header}ENV NODE_ENV=production PORT=${internalPort} HOST=0.0.0.0 HOSTNAME=0.0.0.0
 EXPOSE ${internalPort}
-CMD ["python", "app.py"]
+CMD ${cmd}
+`;
+}
+
+function pythonDockerfile(dirPath: string, internalPort: number): string {
+  const exists = (file: string) => fs.existsSync(path.join(dirPath, file));
+  const requirements = exists('requirements.txt');
+  const manifest = (readText(path.join(dirPath, 'requirements.txt')) + '\n' + readText(path.join(dirPath, 'pyproject.toml'))).toLowerCase();
+  const dep = (name: string) => new RegExp(`(^|[\\s"'\\[,])${name}(?![a-z0-9_-])`, 'm').test(manifest);
+  const install = requirements
+    ? 'RUN pip install --no-cache-dir -r requirements.txt'
+    : 'RUN pip install --no-cache-dir uv && uv pip install --system -r pyproject.toml';
+
+  const asgiModule = ['main.py', 'app.py', 'app/main.py', 'src/main.py', 'server.py']
+    .find((file) => exists(file) && /\bapp\s*=\s*(?:FastAPI|Starlette)\(/.test(readText(path.join(dirPath, file))));
+  let extra = '';
+  let command: string;
+  if (exists('manage.py') && dep('django')) {
+    command = 'python manage.py runserver 0.0.0.0:${PORT}';
+  } else if (asgiModule || dep('fastapi')) {
+    if (!dep('uvicorn') && !/fastapi\[(?:standard|all)\]/.test(manifest)) extra = 'RUN pip install --no-cache-dir uvicorn\n';
+    const module = (asgiModule ?? (exists('app.py') ? 'app.py' : 'main.py')).replace(/\.py$/, '').replace(/\//g, '.');
+    command = `uvicorn ${module}:app --host 0.0.0.0 --port \${PORT}`;
+  } else if (dep('streamlit')) {
+    const script = ['app.py', 'main.py', 'streamlit_app.py'].find(exists) ?? 'app.py';
+    command = `streamlit run ${script} --server.address 0.0.0.0 --server.port \${PORT}`;
+  } else if (dep('flask') && exists('app.py')) {
+    command = 'flask --app app run --host 0.0.0.0 --port ${PORT}';
+  } else {
+    const script = ['app.py', 'main.py', 'server.py', '__main__.py'].find(exists) ?? 'main.py';
+    command = `python ${script}`;
+  }
+  return `FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PORT=${internalPort}
+WORKDIR /app
+COPY . .
+${install}
+${extra}EXPOSE ${internalPort}
+CMD ["sh", "-c", ${JSON.stringify(command)}]
+`;
+}
+
+function goDockerfile(dirPath: string, internalPort: number): string {
+  let target = '.';
+  if (!fs.existsSync(path.join(dirPath, 'main.go'))) {
+    const cmdDir = path.join(dirPath, 'cmd');
+    const mains = fs.existsSync(cmdDir)
+      ? fs.readdirSync(cmdDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && fs.existsSync(path.join(cmdDir, entry.name, 'main.go')))
+        .map((entry) => entry.name)
+      : [];
+    if (mains.length) target = `./cmd/${mains.find((name) => name === path.basename(dirPath)) ?? mains[0]}`;
+  }
+  return `FROM golang:1.23-alpine AS build
+ENV CGO_ENABLED=0 GOTOOLCHAIN=auto
+WORKDIR /src
+COPY . .
+RUN go mod download
+RUN go build -trimpath -ldflags="-s -w" -o /out/app ${target}
+
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates tzdata
+WORKDIR /app
+COPY --from=build /out/app /app/app
+ENV PORT=${internalPort}
+EXPOSE ${internalPort}
+CMD ["/app/app"]
+`;
+}
+
+export function autoDockerfileForDir(dirPath: string, internalPort: number): string {
+  const exists = (file: string) => fs.existsSync(path.join(dirPath, file));
+  if (exists('package.json')) return nodeDockerfile(dirPath, internalPort);
+  if (exists('requirements.txt') || exists('pyproject.toml')) return pythonDockerfile(dirPath, internalPort);
+  if (exists('go.mod')) return goDockerfile(dirPath, internalPort);
+  if (exists('index.html')) {
+    return `FROM nginx:alpine
+COPY . /usr/share/nginx/html
+${nginxStaticConfig(internalPort)}
+EXPOSE ${internalPort}
 `;
   }
   return `FROM node:22-alpine
 WORKDIR /app
 COPY . .
+ENV PORT=${internalPort}
 EXPOSE ${internalPort}
 CMD ["node", "server.mjs"]
 `;
@@ -195,20 +336,22 @@ async function buildServiceImage(service: Service, onLog: (line: string) => void
         throw new Error(`Local directory does not exist: ${context}`);
       }
     } else {
-      onLog('[git] Cloning repository...');
+      onLog(`[git] Cloning repository${service.gitBranch ? ` (branch ${service.gitBranch})` : ''}...`);
+      const branchArgs = service.gitBranch ? ['--branch', service.gitBranch] : [];
       try {
-        await execFileAsync('git', ['clone', '--depth', '1', '--', service.sourceRef, context], {
+        await execFileAsync('git', ['clone', '--depth', '1', ...branchArgs, '--', service.sourceRef, context], {
           timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
         });
       } catch {
-        throw new Error('Git clone failed. Check the repository URL and credentials.');
+        throw new Error(`Git clone failed. Check the repository URL${service.gitBranch ? `, branch "${service.gitBranch}"` : ''} and credentials.`);
       }
     }
 
     let dockerfile = path.join(context, 'Dockerfile');
     if (!fs.existsSync(dockerfile)) {
-      dockerfile = path.join(scratch, 'Dockerfile');
+      dockerfile = path.join(scratch, 'Dockerfile.tailrail');
       fs.writeFileSync(dockerfile, autoDockerfileForDir(context, service.internalPort));
+      onLog('[docker] No Dockerfile found; generated one from the project layout');
     }
     const tag = `tailrail/service-${service.id.replace('_', '-')}:latest`;
     onLog(`[docker] Building image ${tag}...`);
@@ -396,4 +539,80 @@ export async function writeAndDeployGateway(opts: {
   }
   if (previous) await removeContainerIfExists(previous.Id).catch((error) => console.error(error));
   return { containerId: id, log: `${bundle.engine} gateway running on port ${port} (${id.slice(0, 12)})` };
+}
+
+const ignorableNetworkError = /not found|No such network|has active endpoints|in use/i;
+
+/** Best-effort removal of a project's Docker network; missing or still-attached networks are ignored. */
+export async function removeProjectNetwork(projectId: string): Promise<void> {
+  try {
+    await runDocker(['network', 'rm', dockerResourceName(projectId)], { timeout: 15_000 });
+  } catch (error) {
+    if (!(error instanceof Error) || !ignorableNetworkError.test(error.message)) throw error;
+  }
+}
+
+/**
+ * Stops and removes every Docker resource TailRail created for a project: service and sidecar containers,
+ * sidecar compose stacks, gateway containers, built images and the project network.
+ * Each step is best-effort so one stale resource cannot block deleting the rest.
+ */
+export async function removeProjectResources(opts: {
+  project: Project;
+  services: Array<Pick<Service, 'id' | 'containerId' | 'sidecarContainerId'>>;
+  onLog?: (line: string) => void;
+}): Promise<void> {
+  const { project, services } = opts;
+  const log = opts.onLog ?? (() => undefined);
+  const attempt = async (label: string, run: () => Promise<unknown>) => {
+    try {
+      await run();
+    } catch (error) {
+      log(`[cleanup] ${label}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
+  const containerIds = new Set<string>();
+  if (project.gatewayContainerId) containerIds.add(project.gatewayContainerId);
+  for (const service of services) {
+    const stackDir = path.join(DATA_DIR, 'stacks', service.id);
+    if (fs.existsSync(path.join(stackDir, 'docker-compose.yml'))) {
+      await attempt(`compose down ${service.id}`, () => runDocker(
+        ['compose', '-p', `tailrail-${service.id.replace('_', '-')}`, 'down', '--remove-orphans'],
+        { cwd: stackDir, env: { ...process.env, TS_AUTHKEY: process.env.TS_AUTHKEY || 'unused' }, timeout: 120_000 },
+      ));
+    }
+    if (service.containerId) containerIds.add(service.containerId);
+    if (service.sidecarContainerId) containerIds.add(service.sidecarContainerId);
+    await attempt(`find containers for ${service.id}`, async () => {
+      for (const container of await findManagedContainers(`tailrail.service=${service.id}`)) containerIds.add(container.Id);
+    });
+  }
+  await attempt('find project containers', async () => {
+    for (const container of await findManagedContainers(`tailrail.project=${project.id}`)) containerIds.add(container.Id);
+  });
+
+  for (const id of containerIds) await attempt(`remove container ${id.slice(0, 12)}`, () => removeContainerIfExists(id));
+  await attempt('remove network', () => removeProjectNetwork(project.id));
+
+  const images = [
+    `tailrail/gateway-${project.id.replace('_', '-')}:latest`,
+    ...services.map((service) => `tailrail/service-${service.id.replace('_', '-')}:latest`),
+  ];
+  for (const image of images) {
+    await attempt(`remove image ${image}`, async () => {
+      try {
+        await runDocker(['image', 'rm', '-f', '--', image], { timeout: 30_000 });
+      } catch (error) {
+        if (!(error instanceof Error) || !/No such image/i.test(error.message)) throw error;
+      }
+    });
+  }
+}
+
+/** Removes generated gateway configuration and sidecar stack files for a project. */
+export function removeProjectFiles(projectId: string, serviceIds: string[]): void {
+  for (const dir of [path.join(DATA_DIR, 'gateways', projectId), ...serviceIds.map((id) => path.join(DATA_DIR, 'stacks', id))]) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }

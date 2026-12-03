@@ -1,17 +1,20 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
+import { Check, ChevronDown, Copy, Play } from 'lucide-react';
+import { Button } from '@ui-sdk/react/button';
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@ui-sdk/react/collapsible';
+import { Field, FieldLabel } from '@ui-sdk/react/field';
+import { Input } from '@ui-sdk/react/input';
 import {
-  Activity,
-  Bot,
-  Check,
-  Copy,
-  GitBranch,
-  Play,
-  Plug,
-  Sparkles,
-  Terminal,
-} from 'lucide-react';
+  SegmentedControl,
+  SegmentedControlIndicator,
+  SegmentedControlItem,
+} from '@ui-sdk/react/segmented-control';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@ui-sdk/react/select';
+import { Switch, SwitchThumb } from '@ui-sdk/react/switch';
+import { Tabs, TabsList, TabsPanel, TabsTab } from '@ui-sdk/react/tabs';
 import { api } from '../api';
 import type { GatewayEngine, McpAuditEntry, Project, Service, SystemStatus } from '../../shared/types';
+import { KIND_LABEL, useCopy, Lamp, PageHead, SectionHead, StatusText } from './ui';
 
 interface McpAgentsViewProps {
   project: Project;
@@ -22,63 +25,52 @@ interface McpAgentsViewProps {
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
 }
 
-export function McpAgentsView({
-  project,
-  services,
-  audit,
-  status,
-  onRefresh,
-  onToast,
-}: McpAgentsViewProps) {
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+interface LineageNode {
+  service: Service;
+  children: LineageNode[];
+}
 
-  // Interactive Agent-Deploys-Agent Playground
-  const agents = services.filter((s) => s.kind === 'agent' || s.kind === 'mcp');
-  const [parentAgent, setParentAgent] = useState(agents[0]?.name || 'orchestrator-agent');
-  const [childName, setChildName] = useState('coder-subagent');
-  const [childRole, setChildRole] = useState('Writes & deploys vibe-coded microservices');
+function buildLineage(agents: Service[]): LineageNode[] {
+  const byId = new Map(agents.map((a) => [a.id, a]));
+  const byName = new Map(agents.map((a) => [a.name, a]));
+  const nodes = new Map<string, LineageNode>(agents.map((a) => [a.id, { service: a, children: [] }]));
+  const roots: LineageNode[] = [];
+  for (const a of agents) {
+    const cfg = a.agentConfig;
+    const parent =
+      (cfg?.deployedByServiceId && byId.get(cfg.deployedByServiceId)) ||
+      (cfg?.deployedByAgentName && byName.get(cfg.deployedByAgentName)) ||
+      null;
+    if (parent && parent.id !== a.id) nodes.get(parent.id)!.children.push(nodes.get(a.id)!);
+    else roots.push(nodes.get(a.id)!);
+  }
+  return roots;
+}
+
+export function McpAgentsView({ project, services, audit, status, onRefresh, onToast }: McpAgentsViewProps) {
+  const agents = useMemo(() => services.filter((s) => s.kind === 'agent' || s.kind === 'mcp'), [services]);
+  const lineage = useMemo(() => buildLineage(agents), [agents]);
+
+  const [parentAgent, setParentAgent] = useState(agents[0]?.name || 'human');
+  const [childName, setChildName] = useState('coder-agent');
+  const [childRole, setChildRole] = useState('Writes and ships small services');
   const [engineChoice, setEngineChoice] = useState<GatewayEngine>(project.gatewayEngine);
   const [canDeployAgents, setCanDeployAgents] = useState(true);
   const [startContainer, setStartContainer] = useState(true);
   const [running, setRunning] = useState(false);
-  const [lastOutput, setLastOutput] = useState<string | null>(null);
+  const [lastOutput, setLastOutput] = useState<{ ok: boolean; text: string } | null>(null);
 
   const mcpUrl = status?.mcpTailscaleUrl || status?.mcpHttpUrl || 'http://127.0.0.1:4242/mcp';
-  const workspaceRoot = status?.workspaceRoot || process.cwd?.() || '.';
+  const workspaceRoot = status?.workspaceRoot || '.';
 
-  const httpMcpSnippet = JSON.stringify(
-    {
-      mcpServers: {
-        tailrail: {
-          type: 'http',
-          url: mcpUrl,
-        },
-      },
-    },
+  const httpSnippet = JSON.stringify({ mcpServers: { tailrail: { type: 'http', url: mcpUrl } } }, null, 2);
+  const stdioSnippet = JSON.stringify(
+    { mcpServers: { tailrail: { command: 'npx', args: ['tsx', `${workspaceRoot}/server/mcp-stdio.ts`] } } },
     null,
     2,
   );
 
-  const stdioMcpSnippet = JSON.stringify(
-    {
-      mcpServers: {
-        tailrail: {
-          command: 'npx',
-          args: ['tsx', `${workspaceRoot}/server/mcp-stdio.ts`],
-        },
-      },
-    },
-    null,
-    2,
-  );
-
-  const copy = (key: string, text: string) => {
-    navigator.clipboard.writeText(text).catch(() => {});
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey(null), 1500);
-  };
-
-  const handleTestDeployAgent = async (e: React.FormEvent) => {
+  const handleDeploy = async (e: React.FormEvent) => {
     e.preventDefault();
     setRunning(true);
     setLastOutput(null);
@@ -96,257 +88,264 @@ export function McpAgentsView({
         },
         parentAgent,
       );
-      setLastOutput(JSON.stringify(res, null, 2));
+      setLastOutput({ ok: true, text: JSON.stringify(res, null, 2) });
       onToast(res.summary, 'ok');
       onRefresh();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setLastOutput(`Error: ${msg}`);
+      setLastOutput({ ok: false, text: msg });
       onToast(msg, 'err');
     } finally {
       setRunning(false);
     }
   };
 
+  const callers = ['human', ...agents.map((a) => a.name)];
+
   return (
-    <div className="h-full overflow-y-auto p-6">
-      <div className="mx-auto max-w-6xl space-y-6">
-        <div>
-          <h1 className="text-xl font-semibold text-white">MCP Server &amp; Agent-to-Agent Orchestration</h1>
-          <p className="mt-1 text-sm text-zinc-400">
-            Connect any coding agent (Claude Code, Codex, Cursor, T3 Code, or your own Dockerized agents) to TailRail&apos;s
-            MCP server so agents can deploy apps, switch between <span className="text-violet-300">Nitro</span> and{' '}
-            <span className="text-emerald-300">Nginx</span>, and spawn child agents onto your tailnet.
+    <div className="h-full overflow-y-auto">
+      <div className="mx-auto max-w-[72rem] px-4 pt-8 pb-16 sm:px-8 sm:pt-12">
+        <PageHead title="Agents">
+          <p>
+            Any MCP client on your tailnet can deploy services, switch the gateway and start other agents through
+            TailRail. Every call is logged here.
           </p>
-        </div>
+        </PageHead>
 
-        {/* Connection Snippets */}
-        <div className="grid gap-4 md:grid-cols-2">
-          <div className="rounded-2xl border border-[#2a2838] bg-[#14131c] p-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-xs font-semibold text-white">
-                <Plug className="h-4 w-4 text-violet-400" />
-                Streamable HTTP MCP (Tailnet &amp; Docker Agents)
+        <div className="mt-10 grid gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]">
+          <section aria-labelledby="lineage-head" className="min-w-0">
+            <SectionHead title={<span id="lineage-head">Lineage</span>}>
+              <span className="text-ink-3">{agents.length} {agents.length === 1 ? 'agent' : 'agents'}</span>
+            </SectionHead>
+            {agents.length === 0 ? (
+              <p className="mt-3 text-ink-2">No agents in {project.name} yet. Use Deploy as an agent below, or call <code>deploy_agent</code> from a client.</p>
+            ) : (
+              <div className="mt-3 rounded-xl border border-rule bg-sheet p-4">
+                <LineageList nodes={lineage} depth={0} />
               </div>
-              <button
-                type="button"
-                onClick={() => copy('http', httpMcpSnippet)}
-                className="inline-flex items-center gap-1 rounded-md border border-[#2d2b3d] px-2 py-1 text-[11px] text-zinc-300 hover:bg-[#1e1d2a]"
-              >
-                {copiedKey === 'http' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                Copy
-              </button>
-            </div>
-            <div className="mt-1.5 font-mono text-[11px] text-violet-300">{mcpUrl}</div>
-            <pre className="mt-2.5 overflow-auto rounded-lg bg-[#0b0a0f] p-3 font-mono text-[11px] text-zinc-300">
-              {httpMcpSnippet}
-            </pre>
-          </div>
-
-          <div className="rounded-2xl border border-[#2a2838] bg-[#14131c] p-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-xs font-semibold text-white">
-                <Terminal className="h-4 w-4 text-emerald-400" />
-                Stdio MCP (Local CLI / IDE Agents)
-              </div>
-              <button
-                type="button"
-                onClick={() => copy('stdio', stdioMcpSnippet)}
-                className="inline-flex items-center gap-1 rounded-md border border-[#2d2b3d] px-2 py-1 text-[11px] text-zinc-300 hover:bg-[#1e1d2a]"
-              >
-                {copiedKey === 'stdio' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                Copy
-              </button>
-            </div>
-            <div className="mt-1.5 font-mono text-[11px] text-zinc-400">npm run mcp:stdio</div>
-            <pre className="mt-2.5 overflow-auto rounded-lg bg-[#0b0a0f] p-3 font-mono text-[11px] text-zinc-300">
-              {stdioMcpSnippet}
-            </pre>
-          </div>
-        </div>
-
-        {/* Live MCP Playground: Agent Deploying Agent */}
-        <div className="grid gap-5 lg:grid-cols-5">
-          <form
-            onSubmit={handleTestDeployAgent}
-            className="space-y-3.5 rounded-2xl border border-violet-500/35 bg-[#151420] p-5 lg:col-span-3"
-          >
-            <div className="flex items-center gap-2">
-              <Sparkles className="h-4 w-4 text-violet-400" />
-              <h2 className="text-sm font-semibold text-white">
-                Test MCP Tool: <code className="text-violet-300">deploy_agent</code>
-              </h2>
-            </div>
-            <p className="text-xs text-zinc-400">
-              Simulates an agent calling TailRail MCP to deploy a child agent onto your tailnet and draw the lineage edge on the Railway canvas.
-            </p>
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="text-xs text-zinc-400">Parent Agent (caller)</label>
-                <input
-                  value={parentAgent}
-                  onChange={(e) => setParentAgent(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-[#2d2b3d] bg-[#0e0d14] px-3 py-1.5 font-mono text-xs text-white focus:border-violet-500 focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="text-xs text-zinc-400">New Child Agent Name</label>
-                <input
-                  required
-                  value={childName}
-                  onChange={(e) => setChildName(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-[#2d2b3d] bg-[#0e0d14] px-3 py-1.5 font-mono text-xs text-white focus:border-violet-500 focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="text-xs text-zinc-400">Child Agent Role</label>
-              <input
-                value={childRole}
-                onChange={(e) => setChildRole(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-[#2d2b3d] bg-[#0e0d14] px-3 py-1.5 text-xs text-white focus:border-violet-500 focus:outline-none"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-4 pt-1">
-              <div className="flex items-center gap-2 text-xs">
-                <span className="text-zinc-400">Gateway:</span>
-                <button
-                  type="button"
-                  onClick={() => setEngineChoice('nitro')}
-                  className={`rounded-md px-2.5 py-1 text-xs font-medium ${
-                    engineChoice === 'nitro' ? 'bg-violet-600 text-white' : 'bg-[#1f1d2c] text-zinc-400'
-                  }`}
-                >
-                  Nitro
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEngineChoice('nginx')}
-                  className={`rounded-md px-2.5 py-1 text-xs font-medium ${
-                    engineChoice === 'nginx' ? 'bg-emerald-600 text-white' : 'bg-[#1f1d2c] text-zinc-400'
-                  }`}
-                >
-                  Nginx
-                </button>
-              </div>
-
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={canDeployAgents}
-                  onChange={(e) => setCanDeployAgents(e.target.checked)}
-                  className="accent-violet-500"
-                />
-                Inject TAILRAIL_MCP_URL (recursive)
-              </label>
-
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={startContainer}
-                  onChange={(e) => setStartContainer(e.target.checked)}
-                  className="accent-violet-500"
-                />
-                Launch live Docker container
-              </label>
-            </div>
-
-            <button
-              type="submit"
-              disabled={running}
-              className="inline-flex items-center gap-2 rounded-lg bg-violet-600 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
-            >
-              <Play className="h-3.5 w-3.5" />
-              {running ? 'Running MCP tool...' : 'Invoke deploy_agent via MCP'}
-            </button>
-
-            {lastOutput && (
-              <pre className="max-h-44 overflow-auto rounded-lg bg-[#0b0a0f] p-3 font-mono text-[11px] text-zinc-300">
-                {lastOutput}
-              </pre>
             )}
-          </form>
+          </section>
 
-          {/* Registered Agent Lineage */}
-          <div className="rounded-2xl border border-[#2a2838] bg-[#14131c] p-5 lg:col-span-2">
-            <div className="flex items-center gap-2 text-sm font-semibold text-white">
-              <Bot className="h-4 w-4 text-violet-400" />
-              Agent Registry ({agents.length})
-            </div>
-            <div className="mt-3 space-y-2.5">
-              {agents.map((a) => (
-                <div key={a.id} className="rounded-xl border border-[#262433] bg-[#100f16] p-3 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-white">{a.name}</span>
-                    <span className="rounded-full bg-[#1e1d2b] px-2 py-0.5 text-[10px] capitalize text-zinc-300">
-                      {a.status}
-                    </span>
-                  </div>
-                  <div className="mt-1 text-[11px] text-zinc-400">{a.agentConfig?.role || 'Agent service'}</div>
-                  <div className="mt-2 flex flex-wrap items-center gap-2 text-[10px]">
-                    {a.agentConfig?.deployedByAgentName && (
-                      <span className="inline-flex items-center gap-1 rounded bg-[#1d1b29] px-1.5 py-0.5 text-zinc-300">
-                        <GitBranch className="h-2.5 w-2.5 text-violet-400" />
-                        parent: {a.agentConfig.deployedByAgentName}
-                      </span>
-                    )}
-                    {a.agentConfig?.canDeployAgents && (
-                      <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-violet-300">
-                        recursive MCP deployer
-                      </span>
-                    )}
-                  </div>
-                </div>
-              ))}
-              {agents.length === 0 && (
-                <div className="text-xs text-zinc-500">No agents registered in this project yet.</div>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Live MCP Audit Feed */}
-        <div className="overflow-hidden rounded-2xl border border-[#2a2838] bg-[#14131c]">
-          <div className="flex items-center justify-between border-b border-[#242230] px-4 py-3">
-            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">
-              <Activity className="h-3.5 w-3.5 text-violet-400" />
-              Live MCP Tool Audit Feed ({audit.length})
-            </div>
-            <span className="text-[11px] text-zinc-500">
-              12 MCP tools available: deploy_agent, deploy_service, switch_gateway_engine, get_agent_topology...
-            </span>
-          </div>
-          <div className="divide-y divide-[#22202d]">
-            {audit.map((entry) => (
-              <div key={entry.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <span
-                    className={`h-2 w-2 shrink-0 rounded-full ${
-                      entry.status === 'ok' ? 'bg-emerald-400' : 'bg-rose-500'
-                    }`}
+            <section aria-labelledby="connect-head" className="min-w-0">
+              <SectionHead title={<span id="connect-head">Connect a client</span>} />
+              <Tabs defaultValue="http" className="mt-3 min-w-0 overflow-hidden rounded-xl border border-rule bg-sheet">
+                <TabsList aria-label="Transport" className="px-2">
+                  <TabsTab value="http">Over the tailnet</TabsTab>
+                  <TabsTab value="stdio">On this machine</TabsTab>
+                </TabsList>
+                <TabsPanel value="http">
+                  <SnippetBlock
+                    intro={
+                      <>
+                        <p>Streamable HTTP for containers and other machines on the tailnet.</p>
+                        <p className="mt-1.5 font-mono text-[13px] text-ink [overflow-wrap:anywhere]">{mcpUrl}</p>
+                      </>
+                    }
+                    code={httpSnippet}
+                    copyLabel="Copy HTTP config"
                   />
-                  <span className="rounded bg-[#222030] px-1.5 py-0.5 font-mono text-[11px] text-violet-300">
-                    {entry.toolName}
-                  </span>
-                  <span className="font-mono text-[11px] text-zinc-400">{entry.agentName}</span>
-                  <span className="truncate text-zinc-300">{entry.resultSummary}</span>
-                </div>
-                <div className="shrink-0 font-mono text-[10px] text-zinc-500">
-                  {entry.durationMs}ms • {new Date(entry.createdAt).toLocaleTimeString()}
-                </div>
-              </div>
-            ))}
-            {audit.length === 0 && (
-              <div className="px-4 py-6 text-center text-xs text-zinc-500">
-                No MCP tool calls yet. Use the playground above or connect Claude Code / Codex to <code>{mcpUrl}</code>.
-              </div>
-            )}
-          </div>
+                </TabsPanel>
+                <TabsPanel value="stdio">
+                  <SnippetBlock
+                    intro={
+                      <>
+                        For a CLI or editor running here. Same tools, started with{' '}
+                        <code>pnpm run mcp:stdio</code>.
+                      </>
+                    }
+                    code={stdioSnippet}
+                    copyLabel="Copy stdio config"
+                  />
+                </TabsPanel>
+              </Tabs>
+            </section>
         </div>
+
+        <section aria-labelledby="calls-head" className="mt-12">
+          <SectionHead title={<span id="calls-head">Tool calls</span>}>
+            <span className="text-ink-3">Newest first</span>
+          </SectionHead>
+          {audit.length === 0 ? (
+            <p className="mt-3 text-ink-2">
+              No calls yet. Connect a client above, or try <code>deploy_agent</code> below.
+            </p>
+          ) : (
+            <div className="mt-3 overflow-x-auto rounded-xl border border-rule bg-sheet">
+              <table className="w-full min-w-[46rem] text-left text-[14px]">
+                <thead className="border-b border-rule text-ink-3">
+                  <tr>
+                    <th scope="col" className="w-24 px-4 py-2.5 font-semibold">Time</th>
+                    <th scope="col" className="px-4 py-2.5 font-semibold">Tool</th>
+                    <th scope="col" className="px-4 py-2.5 font-semibold">Called by</th>
+                    <th scope="col" className="px-4 py-2.5 font-semibold">Result</th>
+                    <th scope="col" className="w-20 px-4 py-2.5 text-right font-semibold">Took</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-rule">
+                  {audit.map((entry) => (
+                    <tr key={entry.id}>
+                      <td className="px-4 py-2.5 text-ink-3">
+                        <time dateTime={entry.createdAt}>
+                          {new Date(entry.createdAt).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}
+                        </time>
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <span className="flex items-center gap-2">
+                          <Lamp status={entry.status === 'ok' ? 'running' : 'failed'} />
+                          <span className="font-mono text-[13px] text-ink">{entry.toolName}</span>
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5 text-ink-2">{entry.agentName}</td>
+                      <td className={`max-w-[28rem] truncate px-4 py-2.5 ${entry.status === 'ok' ? 'text-ink-2' : 'text-bad'}`} title={entry.resultSummary}>
+                        {entry.resultSummary}
+                      </td>
+                      <td className="px-4 py-2.5 text-right text-ink-3">{entry.durationMs} ms</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        <section aria-labelledby="try-head" className="mt-12">
+          <Collapsible className="overflow-hidden rounded-xl border border-rule bg-sheet">
+            <CollapsibleTrigger className="agent-try-trigger flex w-full items-center justify-between gap-4 px-4 py-4 text-left sm:px-5">
+              <span className="min-w-0">
+                <span id="try-head" className="block font-display text-[1.125rem] leading-tight font-semibold text-ink">
+                  Deploy as an agent
+                </span>
+                <span className="mt-1 block text-[14px] text-ink-2">
+                  Runs the <code>deploy_agent</code> tool as an agent you pick, the same call an MCP client makes.
+                </span>
+              </span>
+              <ChevronDown aria-hidden="true" className="chev h-5 w-5 shrink-0 text-ink-3" />
+            </CollapsibleTrigger>
+            <CollapsiblePanel>
+            <form
+              onSubmit={handleDeploy}
+              className="flex flex-col gap-4 border-t border-rule p-4 sm:p-5"
+            >
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field>
+                  <FieldLabel>Calling agent</FieldLabel>
+                  <Select value={parentAgent} onValueChange={(v) => v && setParentAgent(v)} items={callers}>
+                    <SelectTrigger className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {callers.map((c) => (
+                        <SelectItem key={c} value={c}>
+                          {c}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <Field>
+                  <FieldLabel>New agent name</FieldLabel>
+                  <Input required value={childName} onChange={(e) => setChildName(e.target.value)} />
+                </Field>
+              </div>
+              <Field>
+                <FieldLabel>Role</FieldLabel>
+                <Input value={childRole} onChange={(e) => setChildRole(e.target.value)} />
+              </Field>
+              <Field>
+                <FieldLabel>Gateway</FieldLabel>
+                <SegmentedControl
+                  value={engineChoice}
+                  onValueChange={(v) => v && setEngineChoice(v as GatewayEngine)}
+                  className="w-full sm:w-64"
+                >
+                  <SegmentedControlIndicator />
+                  <SegmentedControlItem value="nitro">Nitro</SegmentedControlItem>
+                  <SegmentedControlItem value="nginx">Nginx</SegmentedControlItem>
+                </SegmentedControl>
+              </Field>
+              <div className="flex flex-col gap-3 border-t border-rule pt-4">
+                <SwitchRow label="It can deploy agents too" checked={canDeployAgents} onChange={setCanDeployAgents} />
+                <SwitchRow label="Start the container now" checked={startContainer} onChange={setStartContainer} />
+              </div>
+              <div>
+                <Button type="submit" data-variant="solid" disabled={running || !childName.trim()}>
+                  <Play aria-hidden="true" />
+                  {running ? 'Running deploy_agent' : 'Run deploy_agent'}
+                </Button>
+              </div>
+              {lastOutput && (
+                <pre
+                  className={`max-h-56 overflow-auto rounded-md border bg-well p-3 font-mono text-[13px] ${
+                    lastOutput.ok ? 'border-rule text-ink-2' : 'border-bad text-bad'
+                  }`}
+                >
+                  {lastOutput.text}
+                </pre>
+              )}
+            </form>
+            </CollapsiblePanel>
+          </Collapsible>
+        </section>
       </div>
     </div>
   );
 }
+
+function SnippetBlock({ intro, code, copyLabel }: { intro: React.ReactNode; code: string; copyLabel: string }) {
+  const { state, copy } = useCopy();
+  return (
+    <div className="min-w-0 p-4">
+      <div className="text-[14px] text-ink-2">{intro}</div>
+      <div className="mt-3 overflow-hidden rounded-md border border-rule bg-well">
+        <div className="flex items-center justify-end gap-2 border-b border-rule px-2 py-1.5">
+          <Button data-variant="ghost" data-size="sm" title={copyLabel} onClick={() => void copy("snippet", code)}>
+            {state?.ok ? <Check className="text-ok" aria-hidden="true" /> : <Copy aria-hidden="true" />}
+            {state?.ok ? 'Copied' : state?.ok === false ? 'Copy failed' : 'Copy config'}
+          </Button>
+        </div>
+        <pre className="max-w-full overflow-x-auto p-3.5 font-mono text-[13px] leading-relaxed text-ink-2">{code}</pre>
+      </div>
+    </div>
+  );
+}
+
+function SwitchRow({ label, checked, onChange }: { label: string; checked: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <label className="flex cursor-pointer items-center justify-between gap-4 text-[14px] text-ink">
+      {label}
+      <Switch checked={checked} onCheckedChange={onChange}>
+        <SwitchThumb />
+      </Switch>
+    </label>
+  );
+}
+
+function LineageList({ nodes, depth }: { nodes: LineageNode[]; depth: number }) {
+  return (
+    <ul className={depth === 0 ? 'flex flex-col gap-3' : 'mt-3 ml-[5px] flex flex-col gap-3 border-l-[2.5px] border-dotted border-spawn pl-4'}>
+      {nodes.map(({ service: a, children }) => (
+        <li key={a.id}>
+          <div className="flex items-start gap-2.5">
+            <span
+              aria-hidden="true"
+              className="mt-1 h-3 w-3 shrink-0 rounded-full bg-sheet"
+              style={{ boxShadow: 'inset 0 0 0 3px var(--color-spawn)' }}
+            />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <span className="font-display text-[0.9375rem] leading-tight font-semibold text-ink">{a.name}</span>
+                <StatusText status={a.status} className="text-[13px]" />
+              </div>
+              <p className="mt-1 text-[14px] leading-snug text-ink-2">{a.agentConfig?.role || KIND_LABEL[a.kind]}</p>
+              {a.agentConfig?.canDeployAgents && (
+                <p className="mt-1.5 text-[13px] font-semibold text-spawn">Can deploy agents</p>
+              )}
+            </div>
+          </div>
+          {children.length > 0 && <LineageList nodes={children} depth={depth + 1} />}
+        </li>
+      ))}
+    </ul>
+  );
+}
+

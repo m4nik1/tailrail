@@ -8,8 +8,11 @@ import {
   inspectContainer,
   reconcileServiceNetwork,
   removeContainerIfExists,
+  removeProjectFiles,
+  removeProjectResources,
   writeAndDeployGateway,
 } from './docker.js';
+import { normalizeGitHubUrl } from './github.js';
 import { generateNginxGateway } from './engines/nginx.js';
 import { generateNitroGateway } from './engines/nitro.js';
 import { urlHost } from './engines/routes.js';
@@ -22,6 +25,9 @@ import type {
   GatewayEngine,
   GeneratedGatewayBundle,
   Project,
+  ProjectServiceSummary,
+  ProjectSummary,
+  ProjectType,
   Service,
   TailscaleStatus,
 } from '../shared/types.js';
@@ -30,7 +36,16 @@ export const SERVER_PORT = port.parse(Number(process.env.TAILRAIL_PORT || 4242))
 
 type ServiceAction = 'start' | 'stop' | 'restart' | 'redeploy' | 'delete';
 type ServicePatch = Partial<Pick<Service, 'name' | 'posX' | 'posY' | 'env' | 'gatewayEngine'
-  | 'exposureMode' | 'tailscaleHostname' | 'internalPort' | 'agentConfig'>>;
+  | 'exposureMode' | 'tailscaleHostname' | 'internalPort' | 'agentConfig' | 'gitBranch'>>;
+
+export interface ProjectSettingsPatch {
+  name?: string;
+  description?: string;
+  environment?: Project['environment'];
+  projectType?: ProjectType;
+  githubUrl?: string | null;
+  githubBranch?: string | null;
+}
 
 interface ServiceInput extends ServicePatch {
   projectId: string;
@@ -79,6 +94,96 @@ function gatewayBundle(project: Project, ts: TailscaleStatus, engine = project.g
   return generate(project, store.listServices(project.id), ts);
 }
 
+function summarizeProject(project: Project, services: StoredService[]): ProjectSummary {
+  const summaries: ProjectServiceSummary[] = services.map((service) => ({
+    id: service.id,
+    name: service.name,
+    slug: service.slug,
+    kind: service.kind,
+    status: service.status,
+    sourceType: service.sourceType,
+    sourceRef: service.sourceRef,
+    exposureMode: service.exposureMode,
+    containerId: service.containerId,
+    publicUrl: service.publicUrl,
+    internalPort: service.internalPort,
+  }));
+  const reachable = services.filter((service) => service.publicUrl && service.kind !== 'database' && service.kind !== 'gateway');
+  const primary = reachable.find((service) => service.status === 'running' && service.kind === 'app')
+    ?? reachable.find((service) => service.status === 'running')
+    ?? reachable.find((service) => service.kind === 'app')
+    ?? reachable[0];
+  return {
+    ...project,
+    serviceCount: services.length,
+    runningCount: services.filter((service) => service.status === 'running').length,
+    containerCount: services.reduce((count, service) => count + (service.containerId ? 1 : 0) + (service.sidecarContainerId ? 1 : 0), 0)
+      + (project.gatewayContainerId ? 1 : 0),
+    primaryUrl: primary?.publicUrl ?? null,
+    services: summaries,
+  };
+}
+
+export function listProjectSummaries(): ProjectSummary[] {
+  const byProject = new Map<string, StoredService[]>();
+  for (const service of store.listServices()) {
+    const list = byProject.get(service.projectId) ?? [];
+    list.push(service);
+    byProject.set(service.projectId, list);
+  }
+  return store.listProjects().map((project) => summarizeProject(project, byProject.get(project.id) ?? []));
+}
+
+export function getProjectSummary(projectId: string): ProjectSummary {
+  const project = getProject(projectId);
+  return summarizeProject(project, store.listServices(project.id));
+}
+
+export function updateProjectSettings(projectId: string, patch: ProjectSettingsPatch) {
+  const { id } = getProject(projectId);
+  return withProjectLock(id, async () => {
+    const githubUrl = patch.githubUrl === undefined ? undefined
+      : patch.githubUrl ? normalizeGitHubUrl(patch.githubUrl) ?? patch.githubUrl : null;
+    const updated = store.updateProject(id, {
+      name: patch.name,
+      description: patch.description,
+      environment: patch.environment,
+      projectType: patch.projectType,
+      githubUrl,
+      githubBranch: patch.githubBranch ?? undefined,
+    });
+    if (!updated) throw new RequestError(`Project not found: ${projectId}`, 404);
+    eventBus.publish('project.updated', updated, id);
+    return getProjectSummary(id);
+  });
+}
+
+export function deleteProjectCompletely(projectId: string) {
+  const { id } = getProject(projectId);
+  return withProjectLock(id, async () => {
+    const project = getProject(id);
+    const services = store.listServices(id);
+    const logs: string[] = [];
+    const docker = await getDockerInfo();
+    if (docker.available) {
+      await removeProjectResources({ project, services, onLog: (line) => logs.push(line) });
+    } else if (project.gatewayContainerId || services.some((service) => service.containerId || service.sidecarContainerId)) {
+      logs.push('[cleanup] Docker unavailable; containers created for this project may need manual removal.');
+    }
+    removeProjectFiles(id, services.map((service) => service.id));
+    store.deleteProject(id);
+    eventBus.publish('project.deleted', { id, name: project.name }, id);
+    return {
+      ok: true,
+      projectId: id,
+      removedServices: services.length,
+      dockerCleanup: docker.available,
+      message: `Deleted ${project.name}${services.length ? ` and ${services.length} service(s)` : ''}`,
+      logs,
+    };
+  });
+}
+
 export async function generateGatewayForProject(projectId: string, engine?: GatewayEngine): Promise<GeneratedGatewayBundle> {
   const ts = await getTailscaleStatus();
   return gatewayBundle(getProject(projectId), ts, engine);
@@ -102,6 +207,7 @@ async function syncGateway(project: Project, deploy: boolean, engine = project.g
       gatewayEngine: saveEngine ? engine : project.gatewayEngine,
       gatewayContainerId: result.containerId,
       gatewayStatus: shouldDeploy ? 'running' : project.gatewayStatus,
+      appliedGatewayRoutes: shouldDeploy ? bundle.routes : project.appliedGatewayRoutes,
     })!;
     if (updated.gatewayEngine !== project.gatewayEngine) eventBus.publish('project.updated', updated, project.id);
     eventBus.publish('gateway.switched', { project: updated, bundle, log }, project.id);
@@ -213,8 +319,13 @@ async function deployService(project: Project, input: ServiceInput, existing?: S
   const ts = await getTailscaleStatus();
   const sourceType = input.sourceType ?? (input.inlineFiles ? 'inline' : existing?.sourceType ?? 'image');
   const kind = input.kind ?? existing?.kind ?? 'app';
-  const sourceRef = input.sourceRef || (sourceType === existing?.sourceType ? existing.sourceRef : undefined)
+  const rawSourceRef = input.sourceRef || (sourceType === existing?.sourceType ? existing.sourceRef : undefined)
     || (sourceType === 'inline' ? `inline://${input.name}` : sourceType === 'image' ? 'nginx:alpine' : '');
+  // Expand GitHub shorthands (owner/repo, github.com/owner/repo); full clone URLs are kept as given.
+  const sourceRef = sourceType === 'git' && !/^(?:https?:\/\/|ssh:\/\/|git@)/.test(rawSourceRef)
+    ? normalizeGitHubUrl(rawSourceRef) ?? rawSourceRef : rawSourceRef;
+  const gitBranch = sourceType !== 'git' ? null
+    : input.gitBranch !== undefined ? input.gitBranch || null : existing?.gitBranch ?? null;
   const defaultPort = kind === 'database' ? 5432 : sourceType === 'image' && /^nginx[:@]/.test(sourceRef) ? 80 : 3000;
   const internalPort = input.internalPort ?? existing?.internalPort ?? defaultPort;
   const inlineFiles = input.inlineFiles === undefined ? existing?.inlineFiles ?? null : input.inlineFiles;
@@ -235,6 +346,7 @@ async function deployService(project: Project, input: ServiceInput, existing?: S
     kind,
     sourceType,
     sourceRef,
+    gitBranch,
     inlineFiles,
     internalPort,
     gatewayEngine,
@@ -263,7 +375,7 @@ async function deployService(project: Project, input: ServiceInput, existing?: S
     status: start ? 'building' : 'queued',
     triggeredBy: input.triggeredBy ?? 'ui',
     gatewayEngine: effectiveEngine,
-    commitOrTag: service.sourceType === 'git' ? 'git' : service.sourceRef,
+    commitOrTag: service.sourceType === 'git' ? service.gitBranch || 'git' : service.sourceRef,
     logs: `[tailrail] Deploying ${service.name} via ${effectiveEngine}`,
   });
   eventBus.publish('deployment.updated', deployment, projectId);

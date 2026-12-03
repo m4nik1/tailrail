@@ -1,8 +1,23 @@
 import React, { useState } from 'react';
-import { Bot, Cpu, Database, Globe, Shield, X } from 'lucide-react';
+import { Shield, X } from 'lucide-react';
+import { Button } from '@ui-sdk/react/button';
+import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@ui-sdk/react/dialog';
+import { Field, FieldDescription, FieldLabel } from '@ui-sdk/react/field';
+import { Input } from '@ui-sdk/react/input';
+import { RadioGroup } from '@ui-sdk/react/radio';
+import {
+  SegmentedControl,
+  SegmentedControlIndicator,
+  SegmentedControlItem,
+} from '@ui-sdk/react/segmented-control';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@ui-sdk/react/select';
+import { Switch, SwitchThumb } from '@ui-sdk/react/switch';
+import { Textarea } from '@ui-sdk/react/textarea';
 import type { ExposureMode, Project, ServiceKind, SourceType } from '../../shared/types';
+import { ChoiceCard, engineName, engineVar, KIND_LABEL, KindIcon } from './ui';
 
 interface CreateModalProps {
+  open: boolean;
   project: Project;
   defaultParentAgent?: string | null;
   onClose: () => void;
@@ -14,7 +29,7 @@ const port = Number(process.env.PORT || 3000);
 http.createServer((req, res) => {
   res.writeHead(200, { 'content-type': 'application/json' });
   res.end(JSON.stringify({
-    service: process.env.TAILRAIL_SERVICE_NAME || 'vibe-app',
+    service: process.env.TAILRAIL_SERVICE_NAME || 'app',
     engine: process.env.TAILRAIL_GATEWAY_ENGINE || 'nitro',
     mcpUrl: process.env.TAILRAIL_MCP_URL || null,
     ok: true,
@@ -23,47 +38,132 @@ http.createServer((req, res) => {
 }).listen(port, '0.0.0.0', () => console.log('Listening on :' + port));
 `;
 
-export function CreateModal({ project, defaultParentAgent, onClose, onSubmit }: CreateModalProps) {
-  const [kind, setKind] = useState<ServiceKind>(defaultParentAgent ? 'agent' : 'app');
-  const [name, setName] = useState(defaultParentAgent ? 'worker-agent' : 'my-vibe-app');
-  const [sourceType, setSourceType] = useState<SourceType>('inline');
-  const [sourceRef, setSourceRef] = useState('nginx:alpine');
+const KINDS: ServiceKind[] = ['app', 'agent', 'mcp', 'database'];
+
+const SOURCE_LABEL: Record<SourceType, string> = {
+  inline: 'Code',
+  image: 'Image',
+  git: 'Git repo',
+  local: 'Folder',
+};
+
+const SOURCES = ['inline', 'image', 'git', 'local'] as const;
+
+/** The port an image usually listens on, so the default matches what will actually answer. */
+function imagePort(ref: string): number {
+  const withoutDigest = ref.trim().toLowerCase().split('@')[0];
+  const lastSegment = withoutDigest.split('/').pop() || '';
+  const name = lastSegment.split(':')[0];
+  const known: Record<string, number> = {
+    nginx: 80,
+    httpd: 80,
+    caddy: 80,
+    traefik: 80,
+    postgres: 5432,
+    mysql: 3306,
+    mariadb: 3306,
+    redis: 6379,
+    valkey: 6379,
+    mongo: 27017,
+    rabbitmq: 5672,
+    grafana: 3000,
+    prometheus: 9090,
+    minio: 9000,
+  };
+  return known[name] ?? 3000;
+}
+
+interface KindDraft {
+  name: string;
+  sourceType: SourceType;
+  refs: Record<Exclude<SourceType, 'inline'>, string>;
+  port: string;
+  portTouched: boolean;
+}
+
+function defaultKindDraft(kind: ServiceKind, defaultParentAgent?: string | null): KindDraft {
+  if (kind === 'database') {
+    return {
+      name: 'postgres-db',
+      sourceType: 'image',
+      refs: { image: 'postgres:16-alpine', git: '', local: '' },
+      port: '5432',
+      portTouched: false,
+    };
+  }
+  return {
+    name: kind === 'agent' ? (defaultParentAgent ? 'worker-agent' : 'my-agent') : kind === 'mcp' ? 'tools-mcp' : 'my-app',
+    sourceType: 'inline',
+    refs: { image: 'nginx:alpine', git: '', local: '' },
+    port: '3000',
+    portTouched: false,
+  };
+}
+
+export function CreateModal({ open, project, defaultParentAgent, onClose, onSubmit }: CreateModalProps) {
+  const initialKind: ServiceKind = defaultParentAgent ? 'agent' : 'app';
+  const [kind, setKind] = useState<ServiceKind>(initialKind);
+  const [kindDrafts, setKindDrafts] = useState<Partial<Record<ServiceKind, KindDraft>>>(() => ({
+    [initialKind]: defaultKindDraft(initialKind, defaultParentAgent),
+  }));
   const [inlineCode, setInlineCode] = useState(DEFAULT_INLINE_CODE);
-  const [internalPort, setInternalPort] = useState(3000);
   const [exposureMode, setExposureMode] = useState<ExposureMode>('gateway');
-  const [role, setRole] = useState('Autonomous agent service on tailnet');
+  const [role, setRole] = useState('Agent service on the tailnet');
   const [canDeployAgents, setCanDeployAgents] = useState(true);
   const [deployedBy, setDeployedBy] = useState(defaultParentAgent || 'human');
   const [startContainer, setStartContainer] = useState(true);
+  const [showCode, setShowCode] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const selectTemplate = (nextKind: ServiceKind) => {
-    setKind(nextKind);
-    if (nextKind === 'database') {
-      setName('postgres-db');
-      setSourceType('image');
-      setSourceRef('postgres:16-alpine');
-      setInternalPort(5432);
-    } else if (nextKind === 'agent') {
-      setName('vibe-agent');
-      setSourceType('inline');
-      setInternalPort(3000);
-    } else if (nextKind === 'mcp') {
-      setName('tools-mcp');
-      setSourceType('inline');
-      setInternalPort(3000);
-    } else {
-      setName('my-vibe-app');
-      setSourceType('inline');
-      setInternalPort(3000);
-    }
+  const draft = kindDrafts[kind] ?? defaultKindDraft(kind, defaultParentAgent);
+  const { name, sourceType, port: internalPort } = draft;
+  const sourceRef = sourceType === 'inline' ? '' : draft.refs[sourceType];
+
+  const updateDraft = (updater: (cur: KindDraft) => KindDraft) => {
+    setKindDrafts((prev) => {
+      const cur = prev[kind] ?? defaultKindDraft(kind, defaultParentAgent);
+      return { ...prev, [kind]: updater(cur) };
+    });
+  };
+
+  const setName = (value: string) => {
+    updateDraft((cur) => ({ ...cur, name: value }));
+  };
+
+  const selectSource = (next: SourceType) => {
+    updateDraft((cur) => ({
+      ...cur,
+      sourceType: next,
+      port: cur.portTouched ? cur.port : String(next === 'image' ? imagePort(cur.refs.image) : 3000),
+    }));
+  };
+
+  const setSourceRef = (value: string) => {
+    if (sourceType === 'inline') return;
+    updateDraft((cur) => ({
+      ...cur,
+      refs: { ...cur.refs, [sourceType]: value },
+      port: sourceType === 'image' && !cur.portTouched ? String(imagePort(value)) : cur.port,
+    }));
+  };
+
+  const setPort = (value: string) => {
+    updateDraft((cur) => ({ ...cur, port: value, portTouched: true }));
+  };
+
+  const selectKind = (next: ServiceKind) => {
+    setKind(next);
+    setKindDrafts((prev) => (prev[next] ? prev : { ...prev, [next]: defaultKindDraft(next, defaultParentAgent) }));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
+    setError(null);
+    const port = Number(internalPort) || 3000;
     try {
-      const payload: Record<string, unknown> = {
+      await onSubmit({
         name: name.trim(),
         kind,
         sourceType,
@@ -72,10 +172,10 @@ export function CreateModal({ project, defaultParentAgent, onClose, onSubmit }: 
           sourceType === 'inline'
             ? {
                 'server.mjs': inlineCode,
-                Dockerfile: `FROM node:22-alpine\nWORKDIR /app\nCOPY server.mjs .\nEXPOSE ${internalPort}\nCMD ["node", "server.mjs"]\n`,
+                Dockerfile: `FROM node:22-alpine\nWORKDIR /app\nCOPY server.mjs .\nEXPOSE ${port}\nCMD ["node", "server.mjs"]\n`,
               }
             : null,
-        internalPort: Number(internalPort) || 3000,
+        internalPort: port,
         exposureMode,
         startContainer,
         env:
@@ -84,236 +184,219 @@ export function CreateModal({ project, defaultParentAgent, onClose, onSubmit }: 
             : {},
         agentConfig:
           kind === 'agent' || kind === 'mcp'
-            ? {
-                role,
-                canDeployAgents,
-                deployedByAgentName: deployedBy || 'human',
-                mcpEndpointPath: '/mcp',
-              }
+            ? { role, canDeployAgents, deployedByAgentName: deployedBy || 'human', mcpEndpointPath: '/mcp' }
             : null,
-      };
-      await onSubmit(payload);
+      });
       onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
     }
   };
 
+  const isAgent = kind === 'agent' || kind === 'mcp';
+  const slug = name.trim() || 'app';
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-xl overflow-hidden rounded-2xl border border-[#2d2b3e] bg-[#14131d] shadow-2xl">
-        <div className="flex items-center justify-between border-b border-[#242230] px-5 py-4">
-          <div>
-            <h2 className="text-base font-semibold text-white">Deploy to {project.name}</h2>
-            <p className="text-xs text-zinc-400">
-              Routed via <span className="uppercase text-violet-300">{project.gatewayEngine}</span> or Tailscale Sidecar
-            </p>
+    <Dialog
+      open={open}
+      dismissible={!submitting}
+      onOpenChange={(next) => {
+        if (!next && !submitting) onClose();
+      }}
+    >
+      <DialogBackdrop />
+      <DialogContent className="flex max-h-[calc(100dvh-2rem)] w-[min(38rem,calc(100vw-2rem))] flex-col gap-0 overflow-hidden p-0">
+        <div className="flex items-start justify-between gap-4 px-6 pt-5 pb-4">
+          <div className="flex min-w-0 flex-col gap-1">
+            <DialogTitle>Add a service to {project.name}</DialogTitle>
+            <DialogDescription>It gets a route on the map as soon as it’s created.</DialogDescription>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-zinc-400 hover:bg-[#1f1e2c] hover:text-white"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <DialogClose aria-label="Close" data-variant="ghost" disabled={submitting}>
+            <X aria-hidden="true" />
+          </DialogClose>
         </div>
 
-        <form onSubmit={handleSubmit} className="max-h-[78vh] space-y-4 overflow-y-auto p-5">
-          {/* Kind Selector */}
-          <div className="grid grid-cols-4 gap-2">
-            {(
-              [
-                { k: 'app', label: 'Vibe App', icon: <Globe className="h-4 w-4 text-emerald-400" /> },
-                { k: 'agent', label: 'AI Agent', icon: <Bot className="h-4 w-4 text-violet-400" /> },
-                { k: 'mcp', label: 'MCP Server', icon: <Cpu className="h-4 w-4 text-fuchsia-400" /> },
-                { k: 'database', label: 'Postgres DB', icon: <Database className="h-4 w-4 text-sky-400" /> },
-              ] as const
-            ).map((item) => (
-              <button
-                key={item.k}
-                type="button"
-                onClick={() => selectTemplate(item.k)}
-                className={`flex flex-col items-center gap-1.5 rounded-xl border p-3 text-xs font-medium transition ${
-                  kind === item.k
-                    ? 'border-violet-500 bg-violet-500/15 text-white'
-                    : 'border-[#282636] bg-[#100f16] text-zinc-400 hover:border-zinc-600'
-                }`}
-              >
-                {item.icon}
-                {item.label}
-              </button>
-            ))}
-          </div>
-
-          <div className="grid gap-3 sm:grid-cols-3">
-            <div className="sm:col-span-2">
-              <label className="text-xs text-zinc-400">Service Name</label>
-              <input
-                required
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-[#2a2838] bg-[#0e0d14] px-3 py-2 font-mono text-xs text-white focus:border-violet-500 focus:outline-none"
-              />
-            </div>
-            <div>
-              <label className="text-xs text-zinc-400">Internal Port</label>
-              <input
-                type="number"
-                value={internalPort}
-                onChange={(e) => setInternalPort(Number(e.target.value))}
-                className="mt-1 w-full rounded-lg border border-[#2a2838] bg-[#0e0d14] px-3 py-2 font-mono text-xs text-white focus:border-violet-500 focus:outline-none"
-              />
-            </div>
-          </div>
-
-          {/* Source Type */}
-          <div>
-            <label className="text-xs text-zinc-400">Deployment Source</label>
-            <div className="mt-1 grid grid-cols-4 gap-1.5 rounded-lg border border-[#262433] bg-[#0e0d14] p-1">
-              {(['inline', 'image', 'local', 'git'] as const).map((st) => (
-                <button
-                  key={st}
-                  type="button"
-                  onClick={() => setSourceType(st)}
-                  className={`rounded-md py-1.5 text-xs font-medium capitalize ${
-                    sourceType === st ? 'bg-[#262438] text-white' : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  {st === 'inline' ? 'Inline Code' : st === 'local' ? 'Local Dir' : st === 'git' ? 'Git Repo' : 'Docker Image'}
-                </button>
+        <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
+          <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-6 pb-5">
+          <Field>
+            <FieldLabel>Kind</FieldLabel>
+            <RadioGroup
+              value={kind}
+              onValueChange={(v) => v && selectKind(v as ServiceKind)}
+              className="grid grid-cols-2 gap-2 sm:grid-cols-4"
+            >
+              {KINDS.map((k) => (
+                <ChoiceCard
+                  key={k}
+                  value={k}
+                  selected={kind === k}
+                  color="var(--color-ink)"
+                  icon={<KindIcon kind={k} className="h-4 w-4" />}
+                  title={k === 'database' ? 'Postgres' : k === 'mcp' ? 'MCP' : KIND_LABEL[k]}
+                />
               ))}
-            </div>
-          </div>
+            </RadioGroup>
+          </Field>
+
+          <Field>
+            <FieldLabel>Name</FieldLabel>
+            <Input required value={name} onChange={(e) => setName(e.target.value)} />
+          </Field>
+
+          <Field>
+            <FieldLabel>Source</FieldLabel>
+            <SegmentedControl
+              aria-label="Source"
+              value={sourceType}
+              onValueChange={(v) => v && selectSource(v as SourceType)}
+              className="w-full max-[399px]:hidden"
+            >
+              <SegmentedControlIndicator />
+              {SOURCES.map((st) => (
+                <SegmentedControlItem key={st} value={st}>
+                  {SOURCE_LABEL[st]}
+                </SegmentedControlItem>
+              ))}
+            </SegmentedControl>
+            <Select
+              value={sourceType}
+              onValueChange={(v) => v && selectSource(v as SourceType)}
+              items={SOURCES.map((st) => ({ value: st, label: SOURCE_LABEL[st] }))}
+            >
+              <SelectTrigger aria-label="Source" className="w-full justify-between min-[400px]:hidden">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {SOURCES.map((st) => (
+                  <SelectItem key={st} value={st}>
+                    {SOURCE_LABEL[st]}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
 
           {sourceType === 'inline' ? (
-            <div>
-              <label className="text-xs text-zinc-400">Inline Node.js Server (auto-built with Docker)</label>
-              <textarea
-                rows={6}
-                value={inlineCode}
-                onChange={(e) => setInlineCode(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-[#2a2838] bg-[#0b0a0f] p-3 font-mono text-[11px] text-zinc-200 focus:border-violet-500 focus:outline-none"
-              />
-            </div>
+            <Field>
+              <div className="flex items-center justify-between gap-3">
+                <FieldLabel>Starter code</FieldLabel>
+                <Button type="button" data-variant="ghost" data-size="sm" onClick={() => setShowCode((v) => !v)}>
+                  {showCode ? 'Hide code' : 'Edit starter code'}
+                </Button>
+              </div>
+              {showCode && (
+                <Textarea
+                  rows={8}
+                  value={inlineCode}
+                  onChange={(e) => setInlineCode(e.target.value)}
+                  spellCheck={false}
+                  aria-label="server.mjs"
+                  className="font-mono text-[13px] leading-relaxed"
+                />
+              )}
+              <FieldDescription>
+                A small Node server in <code>server.mjs</code>, built on <code>node:22-alpine</code>.
+              </FieldDescription>
+            </Field>
           ) : (
-            <div>
-              <label className="text-xs text-zinc-400">
-                {sourceType === 'image'
-                  ? 'Docker Image (e.g. nginx:alpine, postgres:16-alpine)'
-                  : sourceType === 'git'
-                    ? 'Git Repository URL'
-                    : 'Absolute Local Directory Path'}
-              </label>
-              <input
+            <Field>
+              <FieldLabel>
+                {sourceType === 'image' ? 'Image' : sourceType === 'git' ? 'Repository URL' : 'Folder path on this machine'}
+              </FieldLabel>
+              <Input
                 required
                 value={sourceRef}
                 onChange={(e) => setSourceRef(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-[#2a2838] bg-[#0e0d14] px-3 py-2 font-mono text-xs text-white focus:border-violet-500 focus:outline-none"
+                placeholder={
+                  sourceType === 'image'
+                    ? 'postgres:16-alpine'
+                    : sourceType === 'git'
+                      ? 'https://github.com/owner/repo'
+                      : '/home/you/projects/app'
+                }
+                className="font-mono"
               />
-            </div>
+            </Field>
           )}
 
-          {/* Exposure Choice */}
+          <Field className="max-w-[12rem]">
+            <FieldLabel>Container port</FieldLabel>
+            <Input
+              inputMode="numeric"
+              value={internalPort}
+              onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ''))}
+              className="font-mono"
+            />
+          </Field>
+
           {kind !== 'database' && (
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => setExposureMode('gateway')}
-                className={`rounded-xl border p-3 text-left ${
-                  exposureMode === 'gateway'
-                    ? 'border-violet-500 bg-violet-500/10'
-                    : 'border-[#282636] bg-[#100f16]'
-                }`}
+            <Field>
+              <FieldLabel>How it’s reached</FieldLabel>
+              <RadioGroup
+                value={exposureMode}
+                onValueChange={(v) => v && setExposureMode(v as ExposureMode)}
+                className="grid gap-2 sm:grid-cols-2"
               >
-                <div className="text-xs font-semibold text-white">
-                  {project.gatewayEngine.toUpperCase()} Gateway
-                </div>
-                <div className="mt-0.5 text-[11px] text-zinc-400">
-                  Shared tailnet proxy on :{project.gatewayPort}/{name || 'app'}/
-                </div>
-              </button>
-              <button
-                type="button"
-                onClick={() => setExposureMode('tailscale-sidecar')}
-                className={`rounded-xl border p-3 text-left ${
-                  exposureMode === 'tailscale-sidecar'
-                    ? 'border-sky-500 bg-sky-500/10'
-                    : 'border-[#282636] bg-[#100f16]'
-                }`}
-              >
-                <div className="flex items-center gap-1 text-xs font-semibold text-white">
-                  <Shield className="h-3.5 w-3.5 text-sky-400" />
-                  Tailscale Sidecar
-                </div>
-                <div className="mt-0.5 text-[11px] text-zinc-400">
-                  Dedicated https://{name || 'app'}.{project.tailnetDomain}
-                </div>
-              </button>
-            </div>
+                <ChoiceCard
+                  value="gateway"
+                  selected={exposureMode === 'gateway'}
+                  color={engineVar(project.gatewayEngine)}
+                  title={`${engineName(project.gatewayEngine)} gateway`}
+                  detail={`:${project.gatewayPort}/${slug}/`}
+                />
+                <ChoiceCard
+                  value="tailscale-sidecar"
+                  selected={exposureMode === 'tailscale-sidecar'}
+                  color="var(--color-sidecar)"
+                  icon={<Shield className="h-4 w-4 text-sidecar" aria-hidden="true" />}
+                  title="Own tailnet address"
+                  detail={`${slug}.${project.tailnetDomain}`}
+                />
+              </RadioGroup>
+            </Field>
           )}
 
-          {/* Agent Fields */}
-          {(kind === 'agent' || kind === 'mcp') && (
-            <div className="space-y-2.5 rounded-xl border border-violet-500/30 bg-violet-500/5 p-3.5">
-              <div className="grid gap-2.5 sm:grid-cols-2">
-                <div>
-                  <label className="text-xs text-zinc-400">Agent Role</label>
-                  <input
-                    value={role}
-                    onChange={(e) => setRole(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-[#2a2838] bg-[#0e0d14] px-2.5 py-1.5 text-xs text-white"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs text-zinc-400">Deployed By (parent agent)</label>
-                  <input
-                    value={deployedBy}
-                    onChange={(e) => setDeployedBy(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-[#2a2838] bg-[#0e0d14] px-2.5 py-1.5 font-mono text-xs text-white"
-                  />
-                </div>
-              </div>
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={canDeployAgents}
-                  onChange={(e) => setCanDeployAgents(e.target.checked)}
-                  className="accent-violet-500"
-                />
-                Grant TailRail MCP access so this agent can deploy sub-agents
+
+          {isAgent && (
+            <div className="grid gap-4 rounded-md border border-rule bg-well p-4 sm:grid-cols-2">
+              <Field>
+                <FieldLabel>Role</FieldLabel>
+                <Input value={role} onChange={(e) => setRole(e.target.value)} />
+              </Field>
+              <Field>
+                <FieldLabel>Deployed by</FieldLabel>
+                <Input value={deployedBy} onChange={(e) => setDeployedBy(e.target.value)} />
+              </Field>
+              <label className="flex cursor-pointer items-center justify-between gap-4 sm:col-span-2">
+                <span className="text-[14px] text-ink">Let it deploy other agents through TailRail</span>
+                <Switch checked={canDeployAgents} onCheckedChange={setCanDeployAgents}>
+                  <SwitchThumb />
+                </Switch>
               </label>
             </div>
           )}
 
-          <div className="flex items-center justify-between border-t border-[#242230] pt-4">
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
-              <input
-                type="checkbox"
-                checked={startContainer}
-                onChange={(e) => setStartContainer(e.target.checked)}
-                className="accent-violet-500"
-              />
-              Build &amp; start Docker container immediately
+          {error && <p className="text-[14px] text-bad">{error}</p>}
+          </div>
+
+          <div className="flex shrink-0 flex-col gap-3 border-t border-rule bg-sheet px-6 py-4 sm:flex-row sm:items-center sm:justify-between">
+            <label className="flex cursor-pointer items-center gap-3 text-[14px] text-ink">
+              <Switch checked={startContainer} onCheckedChange={setStartContainer}>
+                <SwitchThumb />
+              </Switch>
+              Build and start now
             </label>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onClose}
-                className="rounded-lg border border-[#2a2838] px-3.5 py-2 text-xs text-zinc-300 hover:bg-[#1c1b26]"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={submitting}
-                className="rounded-lg bg-violet-600 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
-              >
-                {submitting ? 'Deploying...' : startContainer ? 'Deploy Now' : 'Save Blueprint'}
-              </button>
+            <div className="flex justify-end gap-2">
+              <DialogClose disabled={submitting}>Cancel</DialogClose>
+              <Button type="submit" data-variant="solid" disabled={submitting || !name.trim()}>
+                {submitting ? 'Adding' : startContainer ? 'Add and deploy' : 'Add service'}
+              </Button>
             </div>
           </div>
         </form>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }

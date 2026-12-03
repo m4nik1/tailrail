@@ -10,8 +10,10 @@ import type {
   EdgeRelation,
   ExposureMode,
   GatewayEngine,
+  GatewayRoute,
   McpAuditEntry,
   Project,
+  ProjectType,
   Service,
   ServiceGatewayOverride,
   ServiceKind,
@@ -45,7 +47,11 @@ db.exec(`
     gateway_port INTEGER NOT NULL DEFAULT 8080,
     gateway_container_id TEXT,
     gateway_status TEXT NOT NULL DEFAULT 'idle',
+    applied_gateway_routes_json TEXT NOT NULL DEFAULT '[]',
     tailnet_domain TEXT NOT NULL DEFAULT 'tailnet.ts.net',
+    project_type TEXT NOT NULL DEFAULT 'web-app',
+    github_url TEXT,
+    github_branch TEXT NOT NULL DEFAULT 'main',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -59,6 +65,7 @@ db.exec(`
     status TEXT NOT NULL DEFAULT 'idle',
     source_type TEXT NOT NULL DEFAULT 'image',
     source_ref TEXT NOT NULL DEFAULT '',
+    git_branch TEXT,
     inline_files_json TEXT,
     internal_port INTEGER NOT NULL DEFAULT 3000,
     host_port INTEGER,
@@ -116,12 +123,28 @@ db.exec(`
   );
 `);
 
-if (!db.prepare("PRAGMA table_info(services)").all().some((column) => column.name === 'runtime_port')) {
+// Idempotent migrations for databases created before a column existed.
+const migrations: Array<[table: 'projects' | 'services', column: string, definition: string]> = [
+  ['services', 'runtime_port', 'INTEGER'],
+  ['services', 'git_branch', 'TEXT'],
+  ['projects', 'project_type', "TEXT NOT NULL DEFAULT 'web-app'"],
+  ['projects', 'github_url', 'TEXT'],
+  ['projects', 'github_branch', "TEXT NOT NULL DEFAULT 'main'"],
+  ['projects', 'applied_gateway_routes_json', "TEXT NOT NULL DEFAULT '[]'"],
+];
+const hasColumn = (table: string, column: string) =>
+  db.prepare(`PRAGMA table_info(${table})`).all().some((row) => row.name === column);
+if (migrations.some(([table, column]) => !hasColumn(table, column))) {
   transaction(() => {
-    if (!db.prepare("PRAGMA table_info(services)").all().some((column) => column.name === 'runtime_port')) {
-      db.exec('ALTER TABLE services ADD COLUMN runtime_port INTEGER');
+    for (const [table, column, definition] of migrations) {
+      if (!hasColumn(table, column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
     }
   });
+}
+
+const PROJECT_TYPES: readonly ProjectType[] = ['web-app', 'api-service', 'ai-agent', 'mcp-server', 'static-site', 'custom-docker'];
+function toProjectType(value: unknown): ProjectType {
+  return PROJECT_TYPES.includes(value as ProjectType) ? (value as ProjectType) : 'web-app';
 }
 
 export type StoredService = Service & { runtimePort: number | null };
@@ -164,7 +187,13 @@ function mapProject(row: Record<string, unknown>): Project {
     gatewayPort: Number(row.gateway_port ?? 8080),
     gatewayContainerId: row.gateway_container_id ? String(row.gateway_container_id) : null,
     gatewayStatus: (row.gateway_status as ServiceStatus) || 'idle',
+    appliedGatewayRoutes: row.applied_gateway_routes_json
+      ? (JSON.parse(String(row.applied_gateway_routes_json)) as GatewayRoute[])
+      : [],
     tailnetDomain: String(row.tailnet_domain ?? 'tailnet.ts.net'),
+    projectType: toProjectType(row.project_type),
+    githubUrl: row.github_url ? String(row.github_url) : null,
+    githubBranch: row.github_branch ? String(row.github_branch) : 'main',
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
@@ -180,6 +209,7 @@ function mapService(row: Record<string, unknown>): StoredService {
     status: (row.status as ServiceStatus) || 'idle',
     sourceType: (row.source_type as SourceType) || 'image',
     sourceRef: String(row.source_ref ?? ''),
+    gitBranch: row.git_branch ? String(row.git_branch) : null,
     inlineFiles: row.inline_files_json ? JSON.parse(String(row.inline_files_json)) : null,
     internalPort: Number(row.internal_port ?? 3000),
     hostPort: row.host_port != null ? Number(row.host_port) : null,
@@ -256,6 +286,9 @@ export const store = {
     environment?: 'production' | 'staging';
     gatewayEngine?: GatewayEngine;
     tailnetDomain?: string;
+    projectType?: ProjectType;
+    githubUrl?: string | null;
+    githubBranch?: string | null;
   }): Project {
     return transaction(() => {
       const now = new Date().toISOString();
@@ -275,8 +308,9 @@ export const store = {
       if (gatewayPort > 65535) throw new Error('No gateway ports available');
 
       db.prepare(
-        `INSERT INTO projects (id, name, slug, description, environment, gateway_engine, gateway_port, tailnet_domain, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO projects (id, name, slug, description, environment, gateway_engine, gateway_port, tailnet_domain,
+           project_type, github_url, github_branch, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         id,
         input.name,
@@ -286,6 +320,9 @@ export const store = {
         input.gatewayEngine ?? 'nitro',
         gatewayPort,
         input.tailnetDomain ?? 'tailnet.ts.net',
+        input.projectType ?? 'web-app',
+        input.githubUrl || null,
+        input.githubBranch || 'main',
         now,
         now,
       );
@@ -299,7 +336,8 @@ export const store = {
     patch: Partial<
       Pick<
         Project,
-        'name' | 'description' | 'environment' | 'gatewayEngine' | 'gatewayPort' | 'gatewayContainerId' | 'gatewayStatus' | 'tailnetDomain'
+        | 'name' | 'description' | 'environment' | 'gatewayEngine' | 'gatewayPort' | 'gatewayContainerId' | 'gatewayStatus'
+        | 'appliedGatewayRoutes' | 'tailnetDomain' | 'projectType' | 'githubUrl' | 'githubBranch'
       >
     >,
   ): Project | null {
@@ -315,7 +353,11 @@ export const store = {
          gateway_port = ?,
          gateway_container_id = ?,
          gateway_status = ?,
+         applied_gateway_routes_json = ?,
          tailnet_domain = ?,
+         project_type = ?,
+         github_url = ?,
+         github_branch = ?,
          updated_at = ?
        WHERE id = ?`,
     ).run(
@@ -326,11 +368,21 @@ export const store = {
       patch.gatewayPort ?? existing.gatewayPort,
       patch.gatewayContainerId !== undefined ? patch.gatewayContainerId : existing.gatewayContainerId,
       patch.gatewayStatus ?? existing.gatewayStatus,
+      JSON.stringify(patch.appliedGatewayRoutes ?? existing.appliedGatewayRoutes),
       patch.tailnetDomain ?? existing.tailnetDomain,
+      patch.projectType ?? existing.projectType,
+      patch.githubUrl !== undefined ? patch.githubUrl || null : existing.githubUrl,
+      patch.githubBranch || existing.githubBranch,
       now,
       existing.id,
     );
     return this.getProject(existing.id);
+  },
+
+  deleteProject(id: string): boolean {
+    // Services, deployments and edges cascade through their foreign keys.
+    const info = db.prepare('DELETE FROM projects WHERE id = ?').run(id);
+    return Number(info.changes) > 0;
   },
 
   listServices(projectId?: string): StoredService[] {
@@ -369,6 +421,7 @@ export const store = {
     kind: ServiceKind;
     sourceType: SourceType;
     sourceRef: string;
+    gitBranch?: string | null;
     inlineFiles?: Record<string, string> | null;
     internalPort?: number;
     hostPort?: number | null;
@@ -393,18 +446,18 @@ export const store = {
       }
 
       const existingCount = this.listServices(input.projectId).length;
-      const defaultX = 120 + (existingCount % 3) * 320;
-      const defaultY = 120 + Math.floor(existingCount / 3) * 210;
+      const defaultX = 430 + (existingCount % 3) * 340;
+      const defaultY = 80 + Math.floor(existingCount / 3) * 210;
 
       const hostPort = input.hostPort !== undefined ? input.hostPort : this.allocateHostPort();
       const tailscaleHostname = input.tailscaleHostname || slug;
 
       db.prepare(
         `INSERT INTO services (
-           id, project_id, name, slug, kind, status, source_type, source_ref, inline_files_json,
+           id, project_id, name, slug, kind, status, source_type, source_ref, git_branch, inline_files_json,
            internal_port, host_port, gateway_engine, exposure_mode, tailscale_hostname, public_url,
            env_json, agent_config_json, pos_x, pos_y, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         id,
         input.projectId,
@@ -414,6 +467,7 @@ export const store = {
         input.status ?? 'idle',
         input.sourceType,
         input.sourceRef,
+        input.gitBranch || null,
         input.inlineFiles ? JSON.stringify(input.inlineFiles) : null,
         input.internalPort ?? 3000,
         hostPort,
@@ -450,6 +504,7 @@ export const store = {
          status = ?,
          source_type = ?,
          source_ref = ?,
+         git_branch = ?,
          inline_files_json = ?,
          internal_port = ?,
          host_port = ?,
@@ -474,6 +529,7 @@ export const store = {
       patch.status ?? existing.status,
       patch.sourceType ?? existing.sourceType,
       patch.sourceRef ?? existing.sourceRef,
+      patch.gitBranch !== undefined ? patch.gitBranch || null : existing.gitBranch ?? null,
       patch.inlineFiles !== undefined
         ? patch.inlineFiles
           ? JSON.stringify(patch.inlineFiles)

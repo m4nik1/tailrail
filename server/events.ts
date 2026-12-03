@@ -3,6 +3,7 @@ import { latestRealtimeEventId, readRealtimeEvents, writeRealtimeEvent } from '.
 export interface RealtimeEvent {
   type:
     | 'project.updated'
+    | 'project.deleted'
     | 'service.created'
     | 'service.updated'
     | 'service.deleted'

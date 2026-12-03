@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { normalizeGitHubUrl } from './github.js';
 
 const text = z.string().max(4096);
 export const name = z.string().trim().min(1).max(128).regex(/^[^\x00-\x1f\x7f]+$/);
@@ -13,12 +14,56 @@ export const inlineFiles = z.record(
   z.string(),
 );
 
+export const projectType = z.enum(['web-app', 'api-service', 'ai-agent', 'mcp-server', 'static-site', 'custom-docker']);
+
+/** Empty/null clears the URL; GitHub forms normalize to https://github.com/owner/repo. */
+export const githubUrl = z
+  .string()
+  .trim()
+  .max(1024)
+  .nullable()
+  .transform((value, ctx) => {
+    if (!value) return null;
+    const normalized = normalizeGitHubUrl(value);
+    if (!normalized) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Expected a GitHub URL, owner/repo, or an HTTP(S)/SSH Git URL' });
+      return z.NEVER;
+    }
+    return normalized;
+  });
+
+export const gitBranch = z
+  .string()
+  .trim()
+  .regex(/^[A-Za-z0-9._/-]{1,128}$/, 'Expected a Git branch name')
+  .refine((value) => !value.includes('..') && !value.startsWith('-'), 'Expected a Git branch name');
+
+/** Optional branch where an empty string or null means "unset". */
+const optionalBranch = z.union([z.literal('').transform(() => null), gitBranch]).nullish();
+
 export const projectInput = z.object({
   name,
   description: text.optional(),
   environment: z.enum(['production', 'staging']).optional(),
   gatewayEngine: engine.optional(),
+  projectType: projectType.optional(),
+  githubUrl: githubUrl.optional(),
+  githubBranch: optionalBranch,
 });
+
+export const projectPatch = z.object({
+  name: name.optional(),
+  description: text.optional(),
+  environment: z.enum(['production', 'staging']).optional(),
+  projectType: projectType.optional(),
+  githubUrl: githubUrl.optional(),
+  githubBranch: optionalBranch,
+}).strict();
+
+export const githubInspectInput = z.object({
+  url: z.string().trim().min(1).max(1024),
+  branch: gitBranch.optional(),
+}).strict();
 
 const networkInput = z.object({
   internalPort: port.optional(),
@@ -33,6 +78,7 @@ export const serviceInput = networkInput.extend({
   kind: z.enum(['app', 'agent', 'mcp', 'database', 'gateway']).optional(),
   sourceType: z.enum(['image', 'local', 'git', 'inline']).optional(),
   sourceRef: text.regex(/^[^\x00-\x1f\x7f]*$/).optional(),
+  gitBranch: optionalBranch,
   inlineFiles: inlineFiles.nullish(),
   startContainer: z.boolean().optional(),
   connectToServiceIds: z.array(name).max(100).optional(),
@@ -51,6 +97,7 @@ export const agentConfig = z.object({
 
 export const servicePatch = networkInput.extend({
   name: name.optional(),
+  gitBranch: optionalBranch,
   posX: z.number().finite().optional(),
   posY: z.number().finite().optional(),
   agentConfig: agentConfig.nullable().optional(),

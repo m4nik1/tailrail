@@ -3,8 +3,11 @@ import type {
   Deployment,
   GatewayEngine,
   GeneratedGatewayBundle,
+  GitHubInspectResult,
   McpAuditEntry,
   Project,
+  ProjectSummary,
+  ProjectType,
   Service,
   SystemStatus,
 } from '../shared/types';
@@ -26,13 +29,43 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getStatus: () => request<SystemStatus>('/api/status'),
-  listProjects: () => request<{ projects: Project[] }>('/api/projects'),
+  listProjects: () => request<{ projects: ProjectSummary[] }>('/api/projects'),
   createProject: (body: {
     name: string;
     description?: string;
     environment?: 'production' | 'staging';
     gatewayEngine?: GatewayEngine;
+    projectType?: ProjectType;
+    githubUrl?: string | null;
+    githubBranch?: string;
   }) => request<{ project: Project }>('/api/projects', { method: 'POST', body: JSON.stringify(body) }),
+
+  updateProject: (
+    projectId: string,
+    patch: {
+      name?: string;
+      description?: string;
+      environment?: 'production' | 'staging';
+      projectType?: ProjectType;
+      githubUrl?: string | null;
+      githubBranch?: string;
+    },
+  ) =>
+    request<{ project: ProjectSummary }>(`/api/projects/${projectId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteProject: (projectId: string) =>
+    request<{ ok: boolean; projectId: string; message: string }>(`/api/projects/${projectId}`, {
+      method: 'DELETE',
+    }),
+
+  inspectGitHub: (url: string, branch?: string) =>
+    request<GitHubInspectResult>('/api/github/inspect', {
+      method: 'POST',
+      body: JSON.stringify(branch ? { url, branch } : { url }),
+    }),
 
   getCanvas: (projectId: string) =>
     request<{

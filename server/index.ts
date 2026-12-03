@@ -8,21 +8,37 @@ import { seedDefaultProjectIfEmpty, store, WORKSPACE_ROOT } from './db.js';
 import { getDockerInfo } from './docker.js';
 import { urlHost } from './engines/routes.js';
 import { eventBus } from './events.js';
+import { inspectGitHubRepo } from './github.js';
 import { createTailRailMcpServer, executeTailRailTool } from './mcp.js';
 import {
+  deleteProjectCompletely,
   deployOrCreateService,
   generateGatewayForProject,
+  getProjectSummary,
   getCombinedServiceLogs,
   getProjectCanvas,
+  listProjectSummaries,
   reconcileOnStartup,
   runServiceAction,
   SERVER_PORT,
   switchProjectGatewayEngine,
   syncProjectGateway,
+  updateProjectSettings,
   updateServiceSettings,
 } from './orchestrator.js';
 import { buildTailscaleSidecarCompose, getTailscaleStatus } from './tailscale.js';
-import { action, agentConfig, engine, name, projectInput, RequestError, serviceInput, servicePatch } from './validation.js';
+import {
+  action,
+  agentConfig,
+  engine,
+  githubInspectInput,
+  name,
+  projectInput,
+  projectPatch,
+  RequestError,
+  serviceInput,
+  servicePatch,
+} from './validation.js';
 import type { SystemStatus } from '../shared/types.js';
 
 const initialTs = await getTailscaleStatus();
@@ -114,15 +130,38 @@ app.get('/api/status', async (_req, res) => {
 });
 
 app.get('/api/projects', (_req, res) => {
-  res.json({ projects: store.listProjects() });
+  res.json({ projects: listProjectSummaries() });
 });
 
 app.post('/api/projects', async (req, res) => {
   const input = projectInput.strict().parse(req.body);
   const ts = await getTailscaleStatus();
-  const project = store.createProject({ ...input, tailnetDomain: ts.tailnetDomain });
+  const project = store.createProject({
+    name: input.name,
+    description: input.description,
+    environment: input.environment,
+    gatewayEngine: input.gatewayEngine,
+    projectType: input.projectType,
+    githubUrl: input.githubUrl,
+    githubBranch: input.githubBranch,
+    tailnetDomain: ts.tailnetDomain,
+  });
   eventBus.publish('project.updated', project, project.id);
-  res.status(201).json({ project });
+  res.status(201).json({ project: getProjectSummary(project.id) });
+});
+
+app.patch('/api/projects/:projectId', async (req, res) => {
+  const project = await updateProjectSettings(req.params.projectId, projectPatch.parse(req.body));
+  res.json({ project });
+});
+
+app.delete('/api/projects/:projectId', async (req, res) => {
+  res.json(await deleteProjectCompletely(req.params.projectId));
+});
+
+app.post('/api/github/inspect', async (req, res) => {
+  const { url, branch } = githubInspectInput.parse(req.body);
+  res.json(await inspectGitHubRepo(url, branch));
 });
 
 app.get('/api/projects/:projectId/canvas', async (req, res) => {
